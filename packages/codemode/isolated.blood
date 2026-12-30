@@ -1,0 +1,19 @@
+namespace codemode
+
+/// Runs codemode on a `std.tasks.Tasks` worker task. With `PoolTasks` this is an
+/// OS worker thread; `Tasks.Deterministic` executes inline for tests.
+pub fn run_codemode_isolated(
+    source_text: str,
+    options: CodemodeOptions,
+) -> CodemodeResult needs { agent_core.ToolRuntime, CodemodeGlobals, std.tasks.Tasks } {
+    let results = std.tasks.par_map<u64, CodemodeResult>(
+        [0u64],
+        |_i: u64| -> CodemodeResult {
+            run_codemode_effect(source_text.clone(), options.clone())
+        },
+    )
+    match results.get_cloned(0) {
+        .Some(result) => result,
+        .None => CodemodeResult.failure("internal", "isolated worker returned no result"),
+    }
+}

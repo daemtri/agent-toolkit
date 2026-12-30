@@ -1,0 +1,23 @@
+namespace codemode
+
+/// Shareable host-global dispatcher so codemode can run on worker tasks.
+pub shareable service CodemodeGlobals {
+    fn call(name: str, args_json: str) -> Result<str, str>;
+}
+
+pub layer CodemodeGlobals.Empty: CodemodeGlobals {
+    fn call(name: str, _args_json: str) -> Result<str, str> {
+        let message = "Global ${name} has no host handler"
+        Result.Err(message)
+    }
+}
+
+/// Runs codemode with globals resolved through the `CodemodeGlobals` effect.
+pub fn run_codemode_effect(
+    source_text: str,
+    options: CodemodeOptions,
+) -> CodemodeResult needs { agent_core.ToolRuntime, CodemodeGlobals } {
+    run_codemode_with(source_text, options, |name: str, args: str| -> Result<str, str> {
+        CodemodeGlobals.call(name, args)
+    })
+}

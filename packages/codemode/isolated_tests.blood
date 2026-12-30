@@ -1,0 +1,58 @@
+namespace codemode
+
+layer TestGlobals: CodemodeGlobals {
+    fn call(name: str, args_json: str) -> Result<str, str> {
+        if name == "host.add" && args_json == "[3,4]" {
+            Result.Ok("7")
+        } else {
+            Result.Err("unexpected global call")
+        }
+    }
+}
+
+test "isolated codemode runs tools and globals through worker entry" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    specs.push(agent_core.ToolSpec.new("echo", "Echo", "Echo text"))
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    scripts.push(agent_core.ToolScript.ok("codemode-1", agent_core.ToolResult.text("echoed")))
+    provide {
+        agent_core.ToolRuntime.Scripted(move specs, move scripts),
+        TestGlobals,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let options = CodemodeOptions.default()
+        options.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+        options.globals.push(CodemodeGlobal.new("host.add", "Add two numbers", "{}").with_spread())
+        let result = run_codemode_isolated(
+            "const v = await tools.echo({ t: 'x' });\nconst n = await host.add(3, 4);\nreturn { v: v, n: n };",
+            options,
+        )
+        assert result.ok
+        assert result.value_json is .Some("{\"v\":\"echoed\",\"n\":7}")
+        assert result.calls.len() == 1
+        assert result.calls[0].tool_name == "echo"
+        assert agent_core.ToolProbe.calls().len() == 1
+    }
+}
+
+test "isolated codemode reports empty globals handler errors" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide {
+        agent_core.ToolRuntime.Scripted(move specs, move scripts),
+        CodemodeGlobals.Empty,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let options = CodemodeOptions.default()
+        options.globals.push(CodemodeGlobal.new("now", "Current time", "{}"))
+        let result = run_codemode_isolated("await now(); return 1;", options)
+        assert !result.ok
+        match result.error {
+            .Some(error) => {
+                assert error.kind == "runtime"
+                assert error.message.contains("no host handler")
+            },
+            .None => assert false,
+        }
+    }
+}
