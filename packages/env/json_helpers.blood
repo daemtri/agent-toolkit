@@ -1,0 +1,120 @@
+namespace env
+
+priv fn env_json_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn env_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn env_json_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn env_json_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn env_json_field_raw(key: str, raw: str) -> str {
+    let out = env_json_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn env_json_field_str(key: str, value: str) -> str {
+    env_json_field_raw(key, env_json_quote(value))
+}
+
+priv fn env_json_field_bool(key: str, value: bool) -> str {
+    env_json_field_raw(key, if value { "true" } else { "false" })
+}
+
+priv fn env_json_field_u64(key: str, value: u64) -> str {
+    let text = ""
+    std.text.push_u64(mut text, value)
+    env_json_field_raw(key, text)
+}
+
+priv fn env_json_field_i64(key: str, value: i64) -> str {
+    let text = ""
+    std.text.push_i64(mut text, value)
+    env_json_field_raw(key, text)
+}
+
+priv fn env_json_field_opt_str(key: str, value: Option<str>) -> str {
+    match value {
+        .Some(text) => env_json_field_str(key, text),
+        .None => env_json_field_raw(key, "null"),
+    }
+}
+
+priv fn env_json_field_opt_u64(key: str, value: Option<u64>) -> str {
+    match value {
+        .Some(number) => env_json_field_u64(key, number),
+        .None => env_json_field_raw(key, "null"),
+    }
+}
+
+priv fn env_json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn env_json_get_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn env_json_get_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+priv fn env_json_get_i64(value: std.json.Value, key: str) -> Option<i64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_i64(),
+        .None => Option.None,
+    }
+}
+
+priv fn env_json_get_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn env_json_array_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if !value.is_array() {
+        return out
+    }
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => out.push(item.to_owned()),
+            .None => (),
+        }
+        i += 1
+    }
+    out
+}

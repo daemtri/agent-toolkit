@@ -1,0 +1,224 @@
+namespace env
+
+priv fn path_drive_prefix(platform: str, text: str) -> str {
+    if platform == "windows" && text.len() >= 2 && text.byte(1) == 58u8 {
+        let first = text.byte(0)
+        if (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) {
+            return text[0..2].clone()
+        }
+    }
+    ""
+}
+
+pub fn path_is_absolute(platform: str, path: str) -> bool {
+    if platform == "windows" {
+        if path.starts_with("\\") || path.starts_with("/") {
+            return true
+        }
+        if path.len() >= 3 && path.byte(1) == 58u8 {
+            let first = path.byte(0)
+            let third = path.byte(2)
+            if ((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8))
+                && (third == 47u8 || third == 92u8)
+            {
+                return true
+            }
+        }
+        false
+    } else {
+        path.starts_with("/")
+    }
+}
+
+pub fn normalize_path(platform: str, path: str) -> str {
+    let windows = platform == "windows"
+    let slashed = if windows { path.replace("\\", "/") } else { path.clone() }
+    let drive = path_drive_prefix(platform, slashed.clone())
+    let start = if drive.is_empty() { 0u64 } else { drive.len() }
+    let rest = slashed[start..].clone()
+    let rooted = rest.starts_with("/")
+    let body = if rooted { rest[1..].clone() } else { rest.clone() }
+    let segments: Vec<str> = Vec.new()
+    for part in body.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            let last_parent = false
+            if !segments.is_empty() {
+                let last = segments.get_cloned(segments.len() - 1) ?? ""
+                if last == ".." {
+                    last_parent = true
+                }
+            }
+            if !segments.is_empty() && !last_parent {
+                segments = segments.slice(0, segments.len() - 1)
+            } else if !rooted && drive.is_empty() {
+                segments.push("..")
+            }
+        } else {
+            segments.push(part.clone())
+        }
+    }
+    if windows {
+        if !drive.is_empty() {
+            let out = drive.clone()
+            out.push("\\")
+            out.push(std.text.join(segments, "\\"))
+            out
+        } else if rooted {
+            let out = "\\"
+            out.push(std.text.join(segments, "\\"))
+            out
+        } else if segments.is_empty() {
+            ".".clone()
+        } else {
+            std.text.join(segments, "\\")
+        }
+    } else if rooted {
+        let out = "/"
+        out.push(std.text.join(segments, "/"))
+        out
+    } else if segments.is_empty() {
+        ".".clone()
+    } else {
+        std.text.join(segments, "/")
+    }
+}
+
+pub fn join_path_parts(platform: str, parts: Vec<str>) -> str {
+    let windows = platform == "windows"
+    let joined = ""
+    let first = true
+    for part in parts {
+        if !first {
+            joined.push("/")
+        }
+        if windows {
+            joined.push(part.replace("\\", "/"))
+        } else {
+            joined.push(part.clone())
+        }
+        first = false
+    }
+    normalize_path(platform, joined)
+}
+
+pub fn path_root(platform: str, path: str) -> str {
+    let normalized = normalize_path(platform, path)
+    if platform == "windows" {
+        let drive = path_drive_prefix(platform, normalized.clone())
+        if !drive.is_empty() {
+            let out = drive.clone()
+            out.push("\\")
+            out
+        } else if normalized.starts_with("\\") {
+            "\\".clone()
+        } else {
+            ".".clone()
+        }
+    } else if normalized.starts_with("/") {
+        "/".clone()
+    } else {
+        ".".clone()
+    }
+}
+
+priv fn path_last_separator(platform: str, path: str) -> Option<u64> {
+    let windows = platform == "windows"
+    let i = path.len()
+    while i > 0 {
+        let at = i - 1
+        let b = path.byte(at)
+        if b == 47u8 || (windows && b == 92u8) {
+            return Option.Some(at)
+        }
+        i -= 1
+    }
+    Option.None
+}
+
+pub fn path_basename(platform: str, path: str) -> str {
+    let normalized = normalize_path(platform, path)
+    match path_last_separator(platform, normalized.clone()) {
+        .Some(at) => normalized[at + 1..].clone(),
+        .None => normalized,
+    }
+}
+
+pub fn path_parent(platform: str, path: str) -> str {
+    let normalized = normalize_path(platform, path)
+    let root = path_root(platform, normalized.clone())
+    if normalized == root {
+        return root
+    }
+    match path_last_separator(platform, normalized.clone()) {
+        .Some(at) => {
+            if at == 0 {
+                "/".clone()
+            } else {
+                let prefix = normalized[0..at].clone()
+                if platform == "windows" && prefix.len() == 2 && prefix.byte(1) == 58u8 {
+                    let out = prefix.clone()
+                    out.push("\\")
+                    out
+                } else {
+                    prefix
+                }
+            }
+        },
+        .None => ".".clone(),
+    }
+}
+
+priv fn path_expand_file_url(platform: str, path: str) -> str {
+    if !path.starts_with("file://") {
+        return path.clone()
+    }
+    let rest = path[7..].clone()
+    if platform == "windows"
+        && rest.starts_with("/")
+        && rest.len() >= 3
+        && rest.byte(2) == 58u8
+    {
+        rest[1..].clone()
+    } else {
+        rest
+    }
+}
+
+priv fn path_expand_tilde(info: EnvInfo, path: str) -> str {
+    let windows = info.platform == "windows"
+    if path == "~" {
+        return info.home.clone()
+    }
+    if path.starts_with("~/") || (windows && path.starts_with("~\\")) {
+        let rest = path[2..].clone()
+        return join_path_parts(info.platform.clone(), [info.home.clone(), rest])
+    }
+    path.clone()
+}
+
+pub fn resolve_path(info: EnvInfo, path: str) -> Result<str, FileError> {
+    let platform = info.platform.clone()
+    if path.is_empty() {
+        return Result.Ok(normalize_path(platform, info.cwd.clone()))
+    }
+    let expanded = path_expand_tilde(info, path)
+    let slashed = if platform == "windows" {
+        expanded.replace("\\", "/")
+    } else {
+        expanded
+    }
+    let without_url = path_expand_file_url(platform.clone(), slashed)
+    let absolute = if path_is_absolute(platform.clone(), without_url.clone()) {
+        without_url
+    } else {
+        join_path_parts(platform.clone(), [info.cwd.clone(), without_url])
+    }
+    Result.Ok(normalize_path(platform, absolute))
+}
+
+pub fn join_path(info: EnvInfo, parts: Vec<str>) -> Result<str, FileError> {
+    Result.Ok(join_path_parts(info.platform.clone(), parts))
+}

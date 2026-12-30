@@ -1,0 +1,278 @@
+namespace env
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+pub fn FileKind.as_str(kind: FileKind) -> str {
+    match kind {
+        .File => "file",
+        .Directory => "directory",
+        .Symlink => "symlink",
+    }
+}
+
+pub fn FileKind.from_wire(text: str) -> Option<FileKind> {
+    if text == "file" {
+        Option.Some(.File)
+    } else if text == "directory" {
+        Option.Some(.Directory)
+    } else if text == "symlink" {
+        Option.Some(.Symlink)
+    } else {
+        Option.None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileErrorCode {
+    Aborted,
+    NotFound,
+    PermissionDenied,
+    NotDirectory,
+    IsDirectory,
+    Invalid,
+    NotSupported,
+    Unknown,
+}
+
+pub fn FileErrorCode.as_str(code: FileErrorCode) -> str {
+    match code {
+        .Aborted => "aborted",
+        .NotFound => "not_found",
+        .PermissionDenied => "permission_denied",
+        .NotDirectory => "not_directory",
+        .IsDirectory => "is_directory",
+        .Invalid => "invalid",
+        .NotSupported => "not_supported",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn FileErrorCode.from_wire(text: str) -> Option<FileErrorCode> {
+    match text {
+        "aborted" => Option.Some(.Aborted),
+        "not_found" => Option.Some(.NotFound),
+        "permission_denied" => Option.Some(.PermissionDenied),
+        "not_directory" => Option.Some(.NotDirectory),
+        "is_directory" => Option.Some(.IsDirectory),
+        "invalid" => Option.Some(.Invalid),
+        "not_supported" => Option.Some(.NotSupported),
+        "unknown" => Option.Some(.Unknown),
+        _ => Option.None,
+    }
+}
+
+@derive(Show)
+pub struct FileError {
+    pub code: FileErrorCode,
+    pub message: str,
+    pub path: Option<str>,
+}
+
+pub fn FileError.new(move code: FileErrorCode, move message: str) -> FileError {
+    FileError {
+        code,
+        message,
+        path: .None,
+    }
+}
+
+pub fn FileError.at(move code: FileErrorCode, move message: str, move path: str) -> FileError {
+    FileError {
+        code,
+        message,
+        path: .Some(path),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExecutionErrorCode {
+    Aborted,
+    Timeout,
+    ShellUnavailable,
+    SpawnError,
+    CallbackError,
+    Unknown,
+}
+
+pub fn ExecutionErrorCode.as_str(code: ExecutionErrorCode) -> str {
+    match code {
+        .Aborted => "aborted",
+        .Timeout => "timeout",
+        .ShellUnavailable => "shell_unavailable",
+        .SpawnError => "spawn_error",
+        .CallbackError => "callback_error",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn ExecutionErrorCode.from_wire(text: str) -> Option<ExecutionErrorCode> {
+    match text {
+        "aborted" => Option.Some(.Aborted),
+        "timeout" => Option.Some(.Timeout),
+        "shell_unavailable" => Option.Some(.ShellUnavailable),
+        "spawn_error" => Option.Some(.SpawnError),
+        "callback_error" => Option.Some(.CallbackError),
+        "unknown" => Option.Some(.Unknown),
+        _ => Option.None,
+    }
+}
+
+@derive(Show)
+pub struct ExecutionError {
+    pub code: ExecutionErrorCode,
+    pub message: str,
+    pub exit_code: Option<i64>,
+}
+
+pub fn ExecutionError.new(move code: ExecutionErrorCode, move message: str) -> ExecutionError {
+    ExecutionError {
+        code,
+        message,
+        exit_code: .None,
+    }
+}
+
+pub fn ExecutionError.with_exit(
+    move code: ExecutionErrorCode,
+    move message: str,
+    exit_code: i64,
+) -> ExecutionError {
+    ExecutionError {
+        code,
+        message,
+        exit_code: .Some(exit_code),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnvErrorCode {
+    Transport,
+    Protocol,
+    FrameTooLarge,
+    MalformedFrame,
+    UnexpectedFrame,
+    Remote,
+    Unsupported,
+}
+
+pub fn EnvErrorCode.as_str(code: EnvErrorCode) -> str {
+    match code {
+        .Transport => "transport",
+        .Protocol => "protocol",
+        .FrameTooLarge => "frame_too_large",
+        .MalformedFrame => "malformed_frame",
+        .UnexpectedFrame => "unexpected_frame",
+        .Remote => "remote",
+        .Unsupported => "unsupported",
+    }
+}
+
+@derive(Show)
+pub struct EnvError {
+    pub code: EnvErrorCode,
+    pub message: str,
+}
+
+pub fn EnvError.new(move code: EnvErrorCode, move message: str) -> EnvError {
+    EnvError { code, message }
+}
+
+@derive(Show)
+pub struct FileInfo {
+    pub name: str,
+    pub path: str,
+    pub kind: FileKind,
+    pub size: u64,
+    pub mtime_ms: u64,
+}
+
+@derive(Show)
+pub struct EnvInfo {
+    pub id: str,
+    pub platform: str,
+    pub arch: str,
+    pub home: str,
+    pub cwd: str,
+}
+
+@derive(Show)
+pub enum ExecCommand {
+    Shell { command: str },
+    Argv { argv: Vec<str> },
+}
+
+pub fn ExecCommand.shell(move command: str) -> ExecCommand {
+    .Shell { command }
+}
+
+pub fn ExecCommand.argv(move argv: Vec<str>) -> ExecCommand {
+    .Argv { argv }
+}
+
+pub fn ExecCommand.label(cmd: ExecCommand) -> str {
+    match cmd {
+        .Shell { command } => {
+            let out = "shell:"
+            out.push(command)
+            out
+        },
+        .Argv { argv } => {
+            let out = "argv:"
+            out.push(std.text.join(argv, " "))
+            out
+        },
+    }
+}
+
+@derive(Show)
+pub struct ExecOptions {
+    pub cwd: Option<str>,
+    pub env: Vec<(str, str)>,
+    pub inherit_env: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+pub fn ExecOptions.default() -> ExecOptions {
+    ExecOptions {
+        cwd: .None,
+        env: Vec.new(),
+        inherit_env: true,
+        timeout_ms: .None,
+    }
+}
+
+@derive(Show)
+pub struct ExecResult {
+    pub exit_code: i64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub duration_ms: u64,
+}
+
+pub fn ExecResult.new(
+    exit_code: i64,
+    move stdout: Vec<u8>,
+    move stderr: Vec<u8>,
+    duration_ms: u64,
+) -> ExecResult {
+    ExecResult {
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms,
+    }
+}
+
+pub fn ExecResult.from_text(exit_code: i64, stdout: str, stderr: str) -> ExecResult {
+    ExecResult {
+        exit_code,
+        stdout: std.bytes.of_str(stdout),
+        stderr: std.bytes.of_str(stderr),
+        duration_ms: 0,
+    }
+}

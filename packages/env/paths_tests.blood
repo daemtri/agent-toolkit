@@ -1,0 +1,130 @@
+namespace env
+
+priv fn paths_test_info(platform: str, home: str, cwd: str) -> EnvInfo {
+    EnvInfo {
+        id: "test",
+        platform: platform.clone(),
+        arch: "x64",
+        home: home.clone(),
+        cwd: cwd.clone(),
+    }
+}
+
+test "env paths normalize posix and windows" {
+    assert normalize_path("linux", "/a/./b/../c/") == "/a/c"
+    assert normalize_path("linux", "/../..") == "/"
+    assert normalize_path("linux", "/") == "/"
+    assert normalize_path("linux", "a/../b") == "b"
+    assert normalize_path("linux", "../../a") == "../../a"
+    assert normalize_path("windows", "C:\\Users\\me\\..\\you\\file.txt") == "C:\\Users\\you\\file.txt"
+    assert normalize_path("windows", "C:/a//b/") == "C:\\a\\b"
+    assert normalize_path("windows", "C:\\") == "C:\\"
+}
+
+test "env paths predicates join root parent basename" {
+    assert path_is_absolute("linux", "/a")
+    assert !path_is_absolute("linux", "a")
+    assert path_is_absolute("windows", "C:\\a")
+    assert path_is_absolute("windows", "C:/a")
+    assert path_is_absolute("windows", "\\a")
+    assert !path_is_absolute("windows", "C:a")
+
+    assert join_path_parts("linux", ["/a", "b", "..", "c"]) == "/a/c"
+    assert join_path_parts("linux", ["a", "b"]) == "a/b"
+    assert join_path_parts("windows", ["C:\\a", "b", "..", "c"]) == "C:\\a\\c"
+
+    assert path_root("linux", "/a/b") == "/"
+    assert path_root("windows", "C:\\a\\b") == "C:\\"
+
+    assert path_parent("linux", "/a/b") == "/a"
+    assert path_parent("linux", "/a") == "/"
+    assert path_parent("linux", "/") == "/"
+    assert path_parent("windows", "C:\\a\\b") == "C:\\a"
+    assert path_parent("windows", "C:\\a") == "C:\\"
+    assert path_parent("windows", "C:\\") == "C:\\"
+
+    assert path_basename("linux", "/a/b") == "b"
+    assert path_basename("linux", "/") == ""
+    assert path_basename("windows", "C:\\a\\b.txt") == "b.txt"
+}
+
+test "env paths resolve relative tilde and file urls" {
+    let linux = paths_test_info("linux", "/home/me", "/work/proj")
+    match resolve_path(linux.clone(), "src/a.rs") {
+        .Ok(path) => assert path == "/work/proj/src/a.rs",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux.clone(), "../x") {
+        .Ok(path) => assert path == "/work/x",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux.clone(), "~") {
+        .Ok(path) => assert path == "/home/me",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux.clone(), "~/notes.txt") {
+        .Ok(path) => assert path == "/home/me/notes.txt",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux.clone(), "/abs/../x") {
+        .Ok(path) => assert path == "/x",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux.clone(), "file:///tmp/a") {
+        .Ok(path) => assert path == "/tmp/a",
+        .Err(_) => assert false,
+    }
+    match resolve_path(linux, "") {
+        .Ok(path) => assert path == "/work/proj",
+        .Err(_) => assert false,
+    }
+
+    let windows = paths_test_info("windows", "C:\\Users\\me", "C:\\work")
+    match resolve_path(windows.clone(), "src\\a") {
+        .Ok(path) => assert path == "C:\\work\\src\\a",
+        .Err(_) => assert false,
+    }
+    match resolve_path(windows.clone(), "~\\x") {
+        .Ok(path) => assert path == "C:\\Users\\me\\x",
+        .Err(_) => assert false,
+    }
+    match resolve_path(windows.clone(), "D:\\data\\..\\file") {
+        .Ok(path) => assert path == "D:\\file",
+        .Err(_) => assert false,
+    }
+    match join_path(windows, ["C:\\work", "a", "b"]) {
+        .Ok(path) => assert path == "C:\\work\\a\\b",
+        .Err(_) => assert false,
+    }
+}
+
+test "env types wire mappings and error constructors" {
+    assert FileKind.as_str(.File) == "file"
+    assert FileKind.as_str(.Directory) == "directory"
+    assert FileKind.as_str(.Symlink) == "symlink"
+    assert FileKind.from_wire("symlink") is .Some(.Symlink)
+    assert FileKind.from_wire("other") is .None
+
+    assert FileErrorCode.as_str(.NotFound) == "not_found"
+    assert FileErrorCode.as_str(.PermissionDenied) == "permission_denied"
+    assert FileErrorCode.as_str(.NotDirectory) == "not_directory"
+    assert FileErrorCode.as_str(.IsDirectory) == "is_directory"
+    assert FileErrorCode.from_wire("not_found") is .Some(.NotFound)
+    assert FileErrorCode.from_wire("bogus") is .None
+
+    assert ExecutionErrorCode.as_str(.ShellUnavailable) == "shell_unavailable"
+    assert ExecutionErrorCode.as_str(.SpawnError) == "spawn_error"
+    assert ExecutionErrorCode.from_wire("timeout") is .Some(.Timeout)
+    assert ExecutionErrorCode.from_wire("bogus") is .None
+
+    let e = FileError.at(.NotFound, "missing", "/x")
+    assert e.code == .NotFound
+    assert e.message == "missing"
+    assert e.path is .Some("/x")
+    let x = ExecutionError.new(.Timeout, "slow")
+    assert x.code == .Timeout
+    assert x.message == "slow"
+    let env_err = EnvError.new(.Protocol, "bad frame")
+    assert env_err.code == .Protocol
+    assert env_err.message == "bad frame"
+}
