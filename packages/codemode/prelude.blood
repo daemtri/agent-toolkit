@@ -152,21 +152,27 @@ pub fn javascript_prelude() -> str {
   const toolsObj = {};
   const allTools = [];
 
-  function makeTool(name) {
-    return function (args) {
+  function makeCallable(target, name, spread) {
+    return function () {
       let json;
       try {
-        const input = args === undefined ? {} : args;
+        let input;
+        if (spread) {
+          input = [];
+          for (let i = 0; i < arguments.length; i++) input.push(arguments[i]);
+        } else {
+          input = arguments.length === 0 || arguments[0] === undefined ? {} : arguments[0];
+        }
         json = JSON.stringify(input);
       } catch (e) {
         return Promise.reject(e);
       }
       if (json === undefined) {
-        return Promise.reject(new TypeError("Tool arguments are not JSON-serializable"));
+        return Promise.reject(new TypeError("Arguments are not JSON-serializable"));
       }
       return new Promise(function (resolve, reject) {
         const id = "r" + (state.nextPending++);
-        state.pending.push({ id: id, name: name, argsJson: json, resolve: resolve, reject: reject });
+        state.pending.push({ id: id, target: target, name: name, argsJson: json, resolve: resolve, reject: reject });
       });
     };
   }
@@ -203,7 +209,7 @@ pub fn javascript_prelude() -> str {
   function nextPending() {
     if (state.pending.length === 0) return "";
     const p = state.pending[0];
-    return JSON.stringify({ id: p.id, name: p.name, argsJson: p.argsJson });
+    return JSON.stringify({ id: p.id, target: p.target, name: p.name, argsJson: p.argsJson });
   }
 
   function complete(ok, value, name, message) {
@@ -240,7 +246,7 @@ pub fn javascript_prelude() -> str {
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
       const ident = identifier(t.name);
-      const fn = makeTool(t.name);
+      const fn = makeCallable("tool", t.name, false);
       if (!Object.prototype.hasOwnProperty.call(toolsObj, t.name)) {
         Object.defineProperty(toolsObj, t.name, { value: fn, enumerable: true, writable: false, configurable: false });
       }
@@ -259,6 +265,32 @@ pub fn javascript_prelude() -> str {
     defineGlobal("store", store);
     defineGlobal("load", load);
     defineGlobal("console", consoleObj);
+
+    const globalList = options.globals || [];
+    const namespaces = {};
+    for (let i = 0; i < globalList.length; i++) {
+      const g = globalList[i];
+      const fn = makeCallable("global", g.name, g.spread === true);
+      const dot = g.name.indexOf(".");
+      if (dot < 0) {
+        defineGlobal(g.name, fn);
+      } else {
+        const ns = g.name.slice(0, dot);
+        const member = g.name.slice(dot + 1);
+        let obj = namespaces[ns];
+        if (!obj) {
+          obj = {};
+          namespaces[ns] = obj;
+        }
+        Object.defineProperty(obj, member, { value: fn, enumerable: true, writable: false, configurable: false });
+      }
+    }
+    const nsNames = Object.keys(namespaces);
+    for (let i = 0; i < nsNames.length; i++) {
+      const ns = nsNames[i];
+      Object.freeze(namespaces[ns]);
+      defineGlobal(ns, namespaces[ns]);
+    }
   }
 
   function snapshot() {

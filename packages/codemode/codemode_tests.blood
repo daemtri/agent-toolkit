@@ -213,3 +213,143 @@ test "codemode source options override timeout and output budget" {
         }
     }
 }
+
+test "codemode globals run through host callback and stay out of calls" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let options = CodemodeOptions.default()
+        options.globals.push(CodemodeGlobal.new("now", "Current time", "{}"))
+        options.globals.push(CodemodeGlobal.new("models.classify", "Classify text", "{}").with_spread())
+        options.globals.push(CodemodeGlobal.new("fail", "Failing global", "{}"))
+        let source = "const t = await now();\nconst r = await models.classify('cat', 2);\nconst frozen = Object.isFrozen(models);\nlet caught = '';\ntry { await fail(); } catch (e) { caught = e.message; }\nreturn { t: t, r: r, frozen: frozen, caught: caught };"
+        let result = run_codemode_with(source, options, |name: str, args: str| -> Result<str, str> {
+            if name == "now" {
+                Result.Ok("\"2026-01-01\"")
+            } else if name == "models.classify" {
+                if args == "[\"cat\",2]" {
+                    Result.Ok("{\"label\":\"animal\"}")
+                } else {
+                    let message = "unexpected args: "
+                    message.push(args)
+                    Result.Err(message)
+                }
+            } else if name == "fail" {
+                Result.Err("host failed")
+            } else {
+                Result.Err("unknown global")
+            }
+        })
+        assert result.ok
+        assert result.value_json is .Some("{\"t\":\"2026-01-01\",\"r\":{\"label\":\"animal\"},\"frozen\":true,\"caught\":\"host failed\"}")
+        assert result.calls.is_empty()
+        assert agent_core.ToolProbe.calls().is_empty()
+
+        let rejected_options = CodemodeOptions.default()
+        rejected_options.globals.push(CodemodeGlobal.new("now", "Current time", "{}"))
+        let rejected = run_codemode("let message=''; try { await now(); } catch (e) { message = e.message; } return message;", rejected_options)
+        assert rejected.ok
+        match rejected.value_json {
+            .Some(value) => assert value.contains("no host handler"),
+            .None => assert false,
+        }
+    }
+}
+
+test "codemode validates global and tool names in config" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let reserved = CodemodeOptions.default()
+        reserved.globals.push(CodemodeGlobal.new("tools", "reserved", "{}"))
+        let reserved_result = run_codemode("return 1", reserved)
+        assert !reserved_result.ok
+        match reserved_result.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+
+        let duplicate = CodemodeOptions.default()
+        duplicate.globals.push(CodemodeGlobal.new("now", "a", "{}"))
+        duplicate.globals.push(CodemodeGlobal.new("now", "b", "{}"))
+        let duplicate_result = run_codemode("return 1", duplicate)
+        assert !duplicate_result.ok
+        match duplicate_result.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+
+        let conflict = CodemodeOptions.default()
+        conflict.globals.push(CodemodeGlobal.new("models", "plain", "{}"))
+        conflict.globals.push(CodemodeGlobal.new("models.classify", "method", "{}"))
+        let conflict_result = run_codemode("return 1", conflict)
+        assert !conflict_result.ok
+        match conflict_result.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+
+        let nested = CodemodeOptions.default()
+        nested.globals.push(CodemodeGlobal.new("a.b.c", "too deep", "{}"))
+        let nested_result = run_codemode("return 1", nested)
+        assert !nested_result.ok
+        match nested_result.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+
+        let duplicate_tool = CodemodeOptions.default()
+        duplicate_tool.tools.push(CodemodeTool.new("echo", "a", "{}"))
+        duplicate_tool.tools.push(CodemodeTool.new("echo", "b", "{}"))
+        let duplicate_tool_result = run_codemode("return 1", duplicate_tool)
+        assert !duplicate_tool_result.ok
+        match duplicate_tool_result.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+    }
+}
+
+test "codemode declarations render schemas tools globals and samples" {
+    assert to_codemode_identifier("my-tool") == "my_tool"
+    assert to_codemode_identifier("1 tool/x") == "_1_tool_x"
+    assert to_codemode_identifier("") == "_"
+
+    let tool = CodemodeTool.new(
+        "my-tool",
+        "Echo text",
+        "{\"type\":\"object\",\"required\":[\"text\"],\"properties\":{\"text\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"mode\":{\"enum\":[\"a\",\"b\"]},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+    ).with_output_schema("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")
+    let tools: Vec<CodemodeTool> = Vec.new()
+    tools.push(tool.clone())
+
+    let globals: Vec<CodemodeGlobal> = Vec.new()
+    globals.push(CodemodeGlobal.new("now", "Current time", "{}").with_output_schema("{\"type\":\"string\"}"))
+    globals.push(CodemodeGlobal.new("models.classify", "Classify text", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}").with_spread())
+    globals.push(CodemodeGlobal.new("api", "Discover API", "{}").with_signature("(query: string): Promise<string>"))
+
+    let declarations = render_codemode_declarations(tools.clone(), globals.clone())
+    assert declarations.contains("declare const tools: {")
+    assert declarations.contains("Echo text")
+    assert declarations.contains("my_tool(args: { text: string; count?: number; mode?: \"a\" | \"b\"; tags?: Array<string> }): Promise<{ ok?: boolean }>;")
+    assert declarations.contains("declare function now(args: unknown): Promise<string>;")
+    assert declarations.contains("declare function api(query: string): Promise<string>;")
+    assert declarations.contains("declare const models: {")
+    assert declarations.contains("classify(...args: unknown[]): Promise<unknown>;")
+
+    let options = CodemodeOptions.default()
+    options.tools.push(tool.clone())
+    options.globals.push(CodemodeGlobal.new("now", "Current time", "{}"))
+    let from_options = render_codemode_options_declarations(options)
+    assert from_options.contains("my_tool(")
+    assert from_options.contains("declare function now")
+
+    let sample = render_codemode_tool_sample(tool)
+    assert sample.contains("Echo text")
+    assert sample.contains("codemode tool declaration:")
+    assert sample.contains("declare const tools: { my_tool(")
+
+    let unknown_tool = CodemodeTool.new("weird.name", "Bad schema", "not json")
+    let unknown_decl = render_codemode_declarations([unknown_tool], Vec.new())
+    assert unknown_decl.contains("weird_name(args: unknown): Promise<unknown>;")
+}

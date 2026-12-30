@@ -94,6 +94,73 @@ priv fn run_tool_allowed(tools: Vec<CodemodeTool>, name: str) -> bool {
     false
 }
 
+priv fn run_global_allowed(globals: Vec<CodemodeGlobal>, name: str) -> bool {
+    let i = 0u64
+    while i < globals.len() {
+        if globals[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn run_identifier_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 95u8
+        || c == 36u8
+}
+
+priv fn run_identifier_valid(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8 || first == 36u8) {
+        return false
+    }
+    let i = 1u64
+    while i < name.len() {
+        if !run_identifier_char(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn run_reserved_global(name: str) -> bool {
+    name == "tools"
+        || name == "ALL_TOOLS"
+        || name == "console"
+        || name == "text"
+        || name == "image"
+        || name == "exit"
+        || name == "globalThis"
+        || name == "store"
+        || name == "load"
+}
+
+priv fn run_global_name_valid(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() == 0 || parts.len() > 2 {
+        return false
+    }
+    let first = parts.get_cloned(0) ?? ""
+    if !run_identifier_valid(first) || run_reserved_global(first) {
+        return false
+    }
+    if parts.len() == 2 {
+        let second = parts.get_cloned(1) ?? ""
+        if !run_identifier_valid(second) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn run_tool_result_text(result: agent_core.ToolResult) -> str {
     let out = ""
     for block in result.content {
@@ -121,19 +188,64 @@ priv fn run_build_init_request(
     tools: Vec<CodemodeTool>,
     store: Vec<(str, str)>,
     max_output_chars: u64,
+    globals: Vec<CodemodeGlobal>,
 ) -> Result<str, CodemodeError> {
     let tool_parts: Vec<str> = Vec.new()
+    let tool_names: Vec<str> = Vec.new()
     let i = 0u64
     while i < tools.len() {
         let tool = tools[i].clone()
         if tool.name.is_empty() {
             return Result.Err(CodemodeError.new("config", "tool name must not be empty"))
         }
+        let duplicate = false
+        for existing in tool_names {
+            if existing == tool.name {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            return Result.Err(CodemodeError.new("config", "duplicate tool name ${tool.name}"))
+        }
+        tool_names.push(tool.name.clone())
         let parts: Vec<str> = Vec.new()
         parts.push(run_field_str("name", tool.name))
         parts.push(run_field_str("description", tool.description))
         tool_parts.push(run_object(parts))
         i += 1
+    }
+    let global_parts: Vec<str> = Vec.new()
+    let global_names: Vec<str> = Vec.new()
+    let namespaces: Vec<str> = Vec.new()
+    let g = 0u64
+    while g < globals.len() {
+        let global = globals[g].clone()
+        if !run_global_name_valid(global.name) {
+            return Result.Err(CodemodeError.new("config", "invalid global name ${global.name}"))
+        }
+        for existing in global_names {
+            if existing == global.name {
+                return Result.Err(CodemodeError.new("config", "duplicate global name ${global.name}"))
+            }
+        }
+        let parts_name = global.name.split(".")
+        if parts_name.len() == 2 {
+            let ns = parts_name.get_cloned(0) ?? ""
+            namespaces.push(ns)
+        }
+        global_names.push(global.name.clone())
+        let parts: Vec<str> = Vec.new()
+        parts.push(run_field_str("name", global.name))
+        parts.push(run_field_raw("spread", if global.spread { "true" } else { "false" }))
+        global_parts.push(run_object(parts))
+        g += 1
+    }
+    for ns in namespaces {
+        for name in global_names {
+            if ns == name {
+                return Result.Err(CodemodeError.new("config", "global ${ns} conflicts with namespace ${ns}"))
+            }
+        }
     }
     let store_parts: Vec<str> = Vec.new()
     let s = 0u64
@@ -149,6 +261,7 @@ priv fn run_build_init_request(
     parts.push(run_field_raw("op", "\"init\""))
     parts.push(run_field_raw("maxOutputChars", "${max_output_chars}"))
     parts.push(run_field_raw("tools", run_array(tool_parts)))
+    parts.push(run_field_raw("globals", run_array(global_parts)))
     parts.push(run_field_raw("store", run_object(store_parts)))
     Result.Ok(run_object(parts))
 }
@@ -279,11 +392,16 @@ priv fn run_parse_snapshot(snapshot_text: str, move calls: Vec<CodemodeCall>) ->
     }
 }
 
-/// Executes model-written JavaScript in an embedded JS runtime. The script can
-/// only reach injected tools, output/store helpers, and console capture; tools
-/// are validated against `options.tools` before any host `ToolRuntime` call.
-pub fn run_codemode(source_text: str, options: CodemodeOptions) -> CodemodeResult
-needs { agent_core.ToolRuntime } {
+/// Executes model-written JavaScript in an embedded JS runtime with an
+/// explicit host callback for globals. Tool calls are validated against
+/// `options.tools` and go through `ToolRuntime`; globals are validated against
+/// `options.globals`, invoke `on_global(name, args_json)`, and are not recorded
+/// in `result.calls`.
+pub fn run_codemode_with(
+    source_text: str,
+    options: CodemodeOptions,
+    on_global: (str, str) -> Result<str, str>,
+) -> CodemodeResult needs { agent_core.ToolRuntime } {
     let parsed = match try parse_codemode_source(source_text) {
         .Ok(value) => value,
         .Err(error) => return CodemodeResult.failure(error.kind, error.message),
@@ -305,6 +423,7 @@ needs { agent_core.ToolRuntime } {
         options.tools.clone(),
         options.store.clone(),
         max_output_chars,
+        options.globals.clone(),
     ) {
         .Ok(value) => value,
         .Err(error) => return CodemodeResult.failure(error.kind, error.message),
@@ -371,8 +490,37 @@ needs { agent_core.ToolRuntime } {
                 return CodemodeResult.failure_with("internal", "invalid pending tool request", calls)
             }
             let request_id = run_str(pending, "id") ?? ""
+            let target = run_str(pending, "target") ?? "tool"
             let tool_name = run_str(pending, "name") ?? ""
             let args_json = run_str(pending, "argsJson") ?? "{}"
+            if target == "global" {
+                if !run_global_allowed(options.globals.clone(), tool_name) {
+                    let message = "Global ${tool_name} is not available"
+                    let reject_request = run_request_reject(request_id, message)
+                    match try run_host_call(mut rt, reject_request) {
+                        .Ok(_) => (),
+                        .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                    }
+                    continue
+                }
+                match on_global(tool_name.clone(), args_json.clone()) {
+                    .Ok(result_json) => {
+                        let resolve_request = run_request_resolve(request_id, result_json)
+                        match try run_host_call(mut rt, resolve_request) {
+                            .Ok(_) => (),
+                            .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                        }
+                    },
+                    .Err(message) => {
+                        let reject_request = run_request_reject(request_id, message)
+                        match try run_host_call(mut rt, reject_request) {
+                            .Ok(_) => (),
+                            .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                        }
+                    },
+                }
+                continue
+            }
             if !run_tool_allowed(options.tools.clone(), tool_name) {
                 let message = "Tool ${tool_name} is not available"
                 let reject_request = run_request_reject(request_id, message)
@@ -474,6 +622,15 @@ needs { agent_core.ToolRuntime } {
         .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
     }
     run_parse_snapshot(snapshot_text, calls)
+}
+
+/// Runs codemode without host globals (global calls reject).
+pub fn run_codemode(source_text: str, options: CodemodeOptions) -> CodemodeResult
+needs { agent_core.ToolRuntime } {
+    run_codemode_with(source_text, options, |name: str, _args: str| -> Result<str, str> {
+        let message = "Global ${name} has no host handler"
+        Result.Err(message)
+    })
 }
 
 /// Convenience wrapper returning `CodemodeOptions.default()`.

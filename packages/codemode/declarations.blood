@@ -1,0 +1,428 @@
+namespace codemode
+
+priv fn decl_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn decl_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn decl_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn decl_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn decl_array_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if !value.is_array() {
+        return out
+    }
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => out.push(item.to_owned()),
+            .None => (),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn decl_identifier_valid(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+        || first == 36u8
+    if !first_ok {
+        return false
+    }
+    let i = 1u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if !((c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8
+            || c == 36u8) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn to_codemode_identifier(name: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8
+            || c == 36u8
+        if ok {
+            out.push(name[i..i + 1].clone())
+        } else {
+            out.push("_")
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        return "_"
+    }
+    let first = out.byte(0)
+    if first >= 48u8 && first <= 57u8 {
+        let prefixed = "_"
+        prefixed.push(out)
+        return prefixed
+    }
+    out
+}
+
+priv fn decl_literal(value: std.json.Value) -> str {
+    std.json.Value.encode(value)
+}
+
+priv fn decl_object_type(value: std.json.Value, depth: u64) -> str {
+    let properties = match decl_get(value, "properties") {
+        .Some(props) => props,
+        .None => return "Record<string, unknown>",
+    }
+    if !properties.is_object() {
+        return "Record<string, unknown>"
+    }
+    let required_names: Vec<str> = match decl_get(value, "required") {
+        .Some(required_value) => {
+            let names: Vec<str> = Vec.new()
+            for item in decl_array_items(required_value) {
+                if item.as_str() is .Some(name) {
+                    names.push(name)
+                }
+            }
+            names
+        },
+        .None => Vec.new(),
+    }
+    let parts: Vec<str> = Vec.new()
+    match properties {
+        .Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                let key = keys.get(i).clone()
+                let field_schema = values.get(i).clone()
+                let is_required = false
+                let r = 0u64
+                while r < required_names.len() {
+                    if required_names[r] == key {
+                        is_required = true
+                    }
+                    r += 1
+                }
+                let encoded_key = if decl_identifier_valid(key) {
+                    key.clone()
+                } else {
+                    std.json.encode<str>(key)
+                }
+                let optional_mark = if is_required { "" } else { "?" }
+                let field_type = decl_schema_value(field_schema, depth + 1)
+                let line = encoded_key
+                line.push(optional_mark)
+                line.push(": ")
+                line.push(field_type)
+                parts.push(line)
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    if parts.is_empty() {
+        return "{}"
+    }
+    let out = "{ "
+    out.push(std.text.join(parts, "; "))
+    out.push(" }")
+    out
+}
+
+priv fn decl_type_named(type_name: str, value: std.json.Value, depth: u64) -> str {
+    match type_name {
+        "string" => "string",
+        "number" => "number",
+        "integer" => "number",
+        "boolean" => "boolean",
+        "null" => "null",
+        "array" => {
+            match decl_get(value, "items") {
+                .Some(items) => {
+                    let item_type = decl_schema_value(items, depth + 1)
+                    let out = "Array<"
+                    out.push(item_type)
+                    out.push(">")
+                    out
+                },
+                .None => "Array<unknown>",
+            }
+        },
+        "object" => decl_object_type(value, depth),
+        _ => "unknown",
+    }
+}
+
+priv fn decl_schema_value(value: std.json.Value, depth: u64) -> str {
+    if depth > 24 {
+        return "unknown"
+    }
+    if !value.is_object() {
+        return "unknown"
+    }
+    if decl_get(value, "const") is .Some(const_value) {
+        return decl_literal(const_value)
+    }
+    if decl_get(value, "enum") is .Some(enum_value) {
+        let items = decl_array_items(enum_value)
+        if !items.is_empty() {
+            let parts: Vec<str> = Vec.new()
+            for item in items {
+                parts.push(decl_literal(item))
+            }
+            return std.text.join(parts, " | ")
+        }
+    }
+    if decl_get(value, "anyOf") is .Some(any_value) {
+        let options = decl_array_items(any_value)
+        if !options.is_empty() {
+            let parts: Vec<str> = Vec.new()
+            for option in options {
+                parts.push(decl_schema_value(option, depth + 1))
+            }
+            return std.text.join(parts, " | ")
+        }
+    }
+    if decl_get(value, "oneOf") is .Some(one_value) {
+        let options = decl_array_items(one_value)
+        if !options.is_empty() {
+            let parts: Vec<str> = Vec.new()
+            for option in options {
+                parts.push(decl_schema_value(option, depth + 1))
+            }
+            return std.text.join(parts, " | ")
+        }
+    }
+    match decl_get(value, "type") {
+        .Some(type_value) => {
+            match type_value.as_str() {
+                .Some(type_name) => decl_type_named(type_name, value, depth),
+                .None => {
+                    let types = decl_array_items(type_value)
+                    if !types.is_empty() {
+                        let parts: Vec<str> = Vec.new()
+                        for item in types {
+                            if item.as_str() is .Some(type_name) {
+                                parts.push(decl_type_named(type_name, value, depth))
+                            }
+                        }
+                        if !parts.is_empty() {
+                            return std.text.join(parts, " | ")
+                        }
+                    }
+                    if decl_get(value, "properties") is .Some(_) {
+                        decl_object_type(value, depth)
+                    } else {
+                        "unknown"
+                    }
+                },
+            }
+        },
+        .None => {
+            if decl_get(value, "properties") is .Some(_) {
+                decl_object_type(value, depth)
+            } else {
+                "unknown"
+            }
+        },
+    }
+}
+
+priv fn decl_schema_text_type(schema_text: str) -> str {
+    if schema_text.trim().is_empty() {
+        return "unknown"
+    }
+    let .Some(value) = decl_parse(schema_text) else {
+        return "unknown"
+    }
+    let rendered = decl_schema_value(value, 0)
+    if rendered.len() > 16_000 {
+        "unknown"
+    } else {
+        rendered
+    }
+}
+
+pub fn render_codemode_tool_signature(tool: CodemodeTool) -> str {
+    let input_type = decl_schema_text_type(tool.parameters_json)
+    let output_type = match tool.output_schema_json.clone() {
+        .Some(schema) => decl_schema_text_type(schema),
+        .None => "unknown",
+    }
+    let out = to_codemode_identifier(tool.name)
+    out.push("(args: ")
+    out.push(input_type)
+    out.push("): Promise<")
+    out.push(output_type)
+    out.push(">;")
+    out
+}
+
+priv fn decl_doc(description: str, indent: str) -> str {
+    let trimmed = description.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = ""
+    out.push(indent)
+    out.push("/**\n")
+    for line in trimmed.lines() {
+        let safe = line.replace("*/", "* /")
+        out.push(indent)
+        out.push(" * ")
+        out.push(safe.trim())
+        out.push("\n")
+    }
+    out.push(indent)
+    out.push(" */\n")
+    out
+}
+
+priv fn decl_global_line(global: CodemodeGlobal, head: str, indent: str) -> str {
+    let out = decl_doc(global.description, indent)
+    out.push(indent)
+    out.push(head)
+    match global.signature.clone() {
+        .Some(signature) => {
+            out.push(signature)
+            out.push(";")
+            return out
+        },
+        .None => (),
+    }
+    let output_type = match global.output_schema_json.clone() {
+        .Some(schema) => decl_schema_text_type(schema),
+        .None => "unknown",
+    }
+    out.push("(")
+    if global.spread {
+        out.push("...args: unknown[]")
+    } else {
+        let input_type = decl_schema_text_type(global.parameters_json)
+        out.push("args: ")
+        out.push(input_type)
+    }
+    out.push("): Promise<")
+    out.push(output_type)
+    out.push(">;")
+    out
+}
+
+pub fn render_codemode_tool_sample(tool: CodemodeTool) -> str {
+    let out = tool.description.trim()
+    out.push("\n\ncodemode tool declaration:\n```ts\n")
+    out.push("declare const tools: { ")
+    out.push(render_codemode_tool_signature(tool))
+    out.push(" };\n```")
+    out
+}
+
+/// Renders TypeScript declarations for the script-visible API. Tools become
+/// members of `declare const tools`; plain globals become `declare function`;
+/// `namespace.member` globals become members of `declare const namespace`.
+pub fn render_codemode_declarations(
+    tools: Vec<CodemodeTool>,
+    globals: Vec<CodemodeGlobal>,
+) -> str {
+    let sections: Vec<str> = Vec.new()
+    if !tools.is_empty() {
+        let members = ""
+        for tool in tools {
+            let entry = decl_doc(tool.description, "  ")
+            entry.push("  ")
+            entry.push(render_codemode_tool_signature(tool))
+            if !members.is_empty() {
+                members.push("\n")
+            }
+            members.push(entry)
+        }
+        let section = "declare const tools: {\n"
+        section.push(members)
+        section.push("\n};")
+        sections.push(section)
+    }
+    let ns_names: Vec<str> = Vec.new()
+    let ns_members: Vec<Vec<str>> = Vec.new()
+    for global in globals {
+        let parts = global.name.split(".")
+        if parts.len() == 2 {
+            let ns = parts.get_cloned(0) ?? ""
+            let member = parts.get_cloned(1) ?? ""
+            let line = decl_global_line(global.clone(), member, "  ")
+            let index = 0u64
+            let found = false
+            while index < ns_names.len() {
+                if ns_names[index] == ns {
+                    found = true
+                    break
+                }
+                index += 1
+            }
+            if found {
+                ns_members[index].push(line)
+            } else {
+                ns_names.push(ns)
+                let members: Vec<str> = Vec.new()
+                members.push(line)
+                ns_members.push(members)
+            }
+        } else {
+            let head = "declare function "
+            head.push(global.name)
+            sections.push(decl_global_line(global, head, ""))
+        }
+    }
+    let i = 0u64
+    while i < ns_names.len() {
+        let section = "declare const "
+        section.push(ns_names[i].clone())
+        section.push(": {\n")
+        section.push(std.text.join(ns_members[i].clone(), "\n"))
+        section.push("\n};")
+        sections.push(section)
+        i += 1
+    }
+    std.text.join(sections, "\n\n")
+}
+
+pub fn render_codemode_options_declarations(options: CodemodeOptions) -> str {
+    render_codemode_declarations(options.tools.clone(), options.globals.clone())
+}
