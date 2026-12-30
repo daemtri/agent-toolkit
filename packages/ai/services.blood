@@ -10,10 +10,33 @@ pub service Transport {
     fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { AiError };
 }
 
-/// Provider API key resolution. Phase 1 supports static keys and environment
-/// variables; OAuth layers can implement this service later.
+/// Provider API key resolution. `Auth.Static`, `Auth.Env`, `Auth.Store`, and
+/// `Auth.EnvFallback` can be composed as layers on this service.
 pub service Auth {
     fn api_key(provider: str) -> Option<str>;
+}
+
+/// Stored provider credential. `expires_at_ms == None` means non-expiring
+/// (API key style); OAuth tokens can set an absolute wall-clock expiry.
+pub struct Credential {
+    pub provider: str,
+    pub secret: str,
+    pub expires_at_ms: Option<u64>,
+}
+
+pub fn Credential.new(move provider: str, move secret: str) -> Credential {
+    Credential { provider, secret, expires_at_ms: .None }
+}
+
+pub fn Credential.expiring(move provider: str, move secret: str, expires_at_ms: u64) -> Credential {
+    Credential { provider, secret, expires_at_ms: .Some(expires_at_ms) }
+}
+
+/// Pluggable credential storage (memory, keychain, file, OAuth token cache).
+pub service CredentialStore {
+    fn get(provider: str) -> Option<Credential>;
+    fn set(move credential: Credential);
+    fn remove(provider: str);
 }
 
 /// Deterministic scripted or echo provider behind `Api.Faux`.

@@ -15,7 +15,9 @@ Included:
 - `Transport.Faux` + `TransportProbe` for deterministic tests
 - `Transport.Http(config)` backed by Blood `pkg/http`: buffered `send` plus incremental
   `stream_sse` via `http.HttpStream`/`for_each_sse`
-- `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`)
+- `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`), `Auth.Store` (via
+  `CredentialStore`), and `Auth.EnvFallback` wrapping layer
+- `CredentialStore.Memory` with expiring/non-expiring `Credential`s
 - `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` for custom base URLs
 - `FauxProvider.Echo` and `FauxProvider.Scripted`
 - Request mapping for `temperature`, `max_tokens`, headers/metadata, reasoning

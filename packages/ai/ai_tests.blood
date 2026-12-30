@@ -601,3 +601,46 @@ test "openai compatible provider builds custom base url models" {
     assert provider.models[0].base_url == "http://127.0.0.1:11434/v1"
     assert provider.models[0].api == .OpenAiCompletions
 }
+test "credential store and auth store resolve non-expiring and expiring credentials" {
+    provide {
+        CredentialStore.Memory,
+        Auth.Store,
+        std.sys.Clock.Fixed,
+    } {
+        assert Auth.api_key("openai") is .None
+        CredentialStore.set(Credential.new("openai", "sk-stored"))
+        CredentialStore.set(Credential.expiring("anthropic", "sk-expiring", 0))
+        CredentialStore.set(Credential.expiring("future", "sk-future", 9999999999999))
+        match Auth.api_key("openai") {
+            .Some(key) => assert key == "sk-stored",
+            .None => fail AiError.new("missing stored credential"),
+        }
+        assert Auth.api_key("anthropic") is .None
+        match Auth.api_key("future") {
+            .Some(key) => assert key == "sk-future",
+            .None => fail AiError.new("missing future credential"),
+        }
+        CredentialStore.remove("openai")
+        assert CredentialStore.get("openai") is .None
+        assert Auth.api_key("openai") is .None
+    }
+}
+
+test "auth env fallback prefers inner auth then reads environment" {
+    provide {
+        Auth.Static([("openai", "sk-static")]),
+        Auth.EnvFallback,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "sk-env-ds")
+        match Auth.api_key("openai") {
+            .Some(key) => assert key == "sk-static",
+            .None => fail AiError.new("missing static key"),
+        }
+        match Auth.api_key("deepseek") {
+            .Some(key) => assert key == "sk-env-ds",
+            .None => fail AiError.new("missing env fallback key"),
+        }
+        assert Auth.api_key("unknown") is .None
+    }
+}
