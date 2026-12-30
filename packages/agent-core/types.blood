@@ -61,7 +61,7 @@ pub fn Cost.zero() -> Cost {
     Cost { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0, total: 0.0 }
 }
 
-@derive(Copy, Show)
+@derive(Show)
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -335,6 +335,7 @@ pub struct AgentLoopConfig {
     pub thinking_level: ThinkingLevel,
     pub session_id: Option<str>,
     pub tool_execution: ExecutionMode,
+    pub skip_initial_steering: bool,
 }
 
 pub fn AgentLoopConfig.new(move model: ModelSpec) -> AgentLoopConfig {
@@ -343,6 +344,7 @@ pub fn AgentLoopConfig.new(move model: ModelSpec) -> AgentLoopConfig {
         thinking_level: .Off,
         session_id: .None,
         tool_execution: .Parallel,
+        skip_initial_steering: false,
     }
 }
 

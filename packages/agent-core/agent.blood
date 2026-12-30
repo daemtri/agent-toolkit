@@ -1,0 +1,268 @@
+namespace agent_core
+
+/// Stateful agent wrapper over the effect-driven loop.
+/// Queue operations delegate to `AgentQueues`; event delivery goes through
+/// `AgentEvents`; cancellation is cooperative through `AgentCancel`.
+pub struct Agent {
+    pub state: AgentState,
+    pub tool_execution: ExecutionMode,
+    pub session_id: Option<str>,
+    baseline_system: Option<SystemMessage>,
+    running: bool,
+}
+
+priv fn agent_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn Agent.new(move config: AgentConfig) -> Agent {
+    let AgentConfig {
+        model,
+        thinking_level,
+        system_prompt,
+        messages: initial_messages,
+        tool_execution,
+        session_id,
+    } = config
+
+    let messages: Vec<AgentMessage> = Vec.new()
+    let baseline: Option<SystemMessage> = .None
+    if initial_messages.get_view(0) is .Some(.System(existing)) {
+        baseline = .Some(existing.clone())
+        for message in move initial_messages {
+            messages.push(message)
+        }
+    } else {
+        match move system_prompt {
+            .Some(content) => {
+                let system = SystemMessage { content, timestamp_ms: 0 }
+                baseline = .Some(system.clone())
+                messages.push(AgentMessage.System(system))
+            },
+            .None => (),
+        }
+        for message in move initial_messages {
+            messages.push(message)
+        }
+    }
+
+    Agent {
+        state: AgentState {
+            model,
+            thinking_level,
+            messages,
+            is_streaming: false,
+            error_message: .None,
+        },
+        tool_execution,
+        session_id,
+        baseline_system: baseline,
+        running: false,
+    }
+}
+
+pub fn Agent.steer(a: Agent, move message: AgentMessage) needs { AgentQueues } {
+    AgentQueues.enqueue_steering(move message)
+}
+
+pub fn Agent.follow_up(a: Agent, move message: AgentMessage) needs { AgentQueues } {
+    AgentQueues.enqueue_follow_up(move message)
+}
+
+pub fn Agent.clear_steering_queue(a: Agent) needs { AgentQueues } {
+    AgentQueues.clear_steering()
+}
+
+pub fn Agent.clear_follow_up_queue(a: Agent) needs { AgentQueues } {
+    AgentQueues.clear_follow_up()
+}
+
+pub fn Agent.clear_all_queues(a: Agent) needs { AgentQueues } {
+    AgentQueues.clear_steering()
+    AgentQueues.clear_follow_up()
+}
+
+pub fn Agent.has_queued_messages(a: Agent) -> bool needs { AgentQueues } {
+    AgentQueues.has_any()
+}
+
+pub fn Agent.peek_queued_messages(a: Agent) -> Vec<AgentMessage> needs { AgentQueues } {
+    let steering = AgentQueues.peek_steering()
+    if !steering.is_empty() {
+        return steering
+    }
+    AgentQueues.peek_follow_up()
+}
+
+pub fn Agent.steering_mode(a: Agent) -> QueueMode needs { AgentQueues } {
+    AgentQueues.steering_mode()
+}
+
+pub fn Agent.set_steering_mode(a: Agent, mode: QueueMode) needs { AgentQueues } {
+    AgentQueues.set_steering_mode(mode)
+}
+
+pub fn Agent.follow_up_mode(a: Agent) -> QueueMode needs { AgentQueues } {
+    AgentQueues.follow_up_mode()
+}
+
+pub fn Agent.set_follow_up_mode(a: Agent, mode: QueueMode) needs { AgentQueues } {
+    AgentQueues.set_follow_up_mode(mode)
+}
+
+pub fn Agent.abort(a: Agent) needs { AgentCancel } {
+    AgentCancel.cancel()
+}
+
+pub fn Agent.tools(a: Agent) -> Vec<ToolSpec> needs { ToolRuntime } {
+    ToolRuntime.specs()
+}
+
+pub fn Agent.reset(mut a: Agent) needs { AgentQueues } fails { AgentError } {
+    if a.running {
+        fail AgentError.new("Agent is already processing. Wait for completion before resetting.")
+    }
+    let next: Vec<AgentMessage> = Vec.new()
+    match a.baseline_system {
+        .Some(system) => next.push(AgentMessage.System(system.clone())),
+        .None => (),
+    }
+    a.state.messages = next
+    a.state.is_streaming = false
+    a.state.error_message = .None
+    AgentQueues.clear_steering()
+    AgentQueues.clear_follow_up()
+}
+
+priv fn agent_loop_config(a: Agent, skip_initial_steering: bool) -> AgentLoopConfig {
+    let config = AgentLoopConfig.new(a.state.model.clone())
+    config.thinking_level = a.state.thinking_level
+    config.session_id = a.session_id.clone()
+    config.tool_execution = a.tool_execution
+    config.skip_initial_steering = skip_initial_steering
+    config
+}
+
+priv fn agent_handle_failure(mut a: Agent, move error: AgentError) needs { AgentEvents, AgentCancel, std.sys.Clock } fails { AgentError } {
+    let stop_reason: StopReason = if AgentCancel.is_cancelled() { StopReason.Aborted } else { StopReason.Error }
+    let failure = AssistantMessage.empty(a.state.model.clone(), stop_reason)
+    failure.error_message = .Some(error.message.clone())
+    failure.timestamp_ms = agent_now_ms()
+    a.state.error_message = .Some(error.message)
+
+    let agent_message = AgentMessage.Assistant(failure.clone())
+    a.state.messages.push(agent_message.clone())
+    AgentEvents.emit(AgentEvent.MessageStart { message: agent_message.clone() })?
+    AgentEvents.emit(AgentEvent.MessageEnd { message: agent_message.clone() })?
+    AgentEvents.emit(AgentEvent.TurnEnd {
+        message: failure.clone(),
+        tool_results: Vec.new(),
+    })?
+    let end_messages: Vec<AgentMessage> = Vec.new()
+    end_messages.push(agent_message)
+    AgentEvents.emit(AgentEvent.AgentEnd { messages: end_messages })?
+}
+
+priv fn agent_finish_run(mut a: Agent, move result: Result<Vec<AgentMessage>, AgentError>) needs { AgentEvents, AgentCancel, std.sys.Clock } fails { AgentError } {
+    a.running = false
+    a.state.is_streaming = false
+    match move result {
+        .Ok(added) => {
+            for message in move added {
+                match message {
+                    .Assistant(m) => {
+                        if m.error_message is .Some(text) {
+                            a.state.error_message = .Some(text.clone())
+                        }
+                    },
+                    _ => (),
+                }
+                a.state.messages.push(message)
+            }
+        },
+        .Err(error) => agent_handle_failure(mut a, move error)?,
+    }
+}
+
+priv fn agent_run_prompt(
+    mut a: Agent,
+    move messages: Vec<AgentMessage>,
+    skip_initial_steering: bool,
+) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    if a.running {
+        fail AgentError.new("Agent is already processing. Wait for completion before prompting.")
+    }
+    a.running = true
+    a.state.is_streaming = true
+    a.state.error_message = .None
+    let context = AgentContext.new(a.state.messages.clone())
+    let config = agent_loop_config(a, skip_initial_steering)
+    let result = try run_agent_loop(move messages, context, move config)
+    agent_finish_run(mut a, move result)?
+}
+
+priv fn agent_run_continue(
+    mut a: Agent,
+    skip_initial_steering: bool,
+) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    if a.running {
+        fail AgentError.new("Agent is already processing. Wait for completion before continuing.")
+    }
+    a.running = true
+    a.state.is_streaming = true
+    a.state.error_message = .None
+    let context = AgentContext.new(a.state.messages.clone())
+    let config = agent_loop_config(a, skip_initial_steering)
+    let result = try run_agent_loop_continue(context, move config)
+    agent_finish_run(mut a, move result)?
+}
+
+pub fn Agent.prompt_text(mut a: Agent, move text: str) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    let messages: Vec<AgentMessage> = Vec.new()
+    messages.push(AgentMessage.User(UserMessage { content, timestamp_ms: agent_now_ms() }))
+    agent_run_prompt(mut a, move messages, false)?
+}
+
+pub fn Agent.prompt(mut a: Agent, move messages: Vec<AgentMessage>) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    agent_run_prompt(mut a, move messages, false)?
+}
+
+pub fn Agent.prompt_message(mut a: Agent, move message: AgentMessage) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    let messages: Vec<AgentMessage> = Vec.new()
+    messages.push(message)
+    agent_run_prompt(mut a, move messages, false)?
+}
+
+pub fn Agent.continue(mut a: Agent) needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    if a.running {
+        fail AgentError.new("Agent is already processing. Wait for completion before continuing.")
+    }
+    if a.state.messages.is_empty() {
+        fail AgentError.new("No messages to continue from")
+    }
+    let all_system = true
+    for message in a.state.messages {
+        if !(message is .System(_)) {
+            all_system = false
+        }
+    }
+    if all_system {
+        fail AgentError.new("No messages to continue from")
+    }
+
+    let last = a.state.messages.get_view(a.state.messages.len() - 1) ?? AgentMessage.Custom { kind: "", content: Vec.new(), timestamp_ms: 0 }
+    if last is .Assistant(_) {
+        let steering = AgentQueues.take_steering()
+        if !steering.is_empty() {
+            return agent_run_prompt(mut a, move steering, true)?
+        }
+        let follow_ups = AgentQueues.take_follow_up()
+        if !follow_ups.is_empty() {
+            return agent_run_prompt(mut a, move follow_ups, false)?
+        }
+        fail AgentError.new("Cannot continue from message role: assistant")
+    }
+    agent_run_continue(mut a, false)?
+}

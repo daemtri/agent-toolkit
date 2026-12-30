@@ -1,0 +1,903 @@
+namespace agent_core
+
+priv fn lt_model() -> ModelSpec {
+    ModelSpec {
+        id: "test-model",
+        name: "Test Model",
+        provider: "test",
+        api: "mock",
+        context_window: 4096,
+        max_tokens: 512,
+    }
+}
+
+priv fn lt_user(text: str) -> AgentMessage {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: text.clone() })
+    AgentMessage.User(UserMessage { content, timestamp_ms: 1 })
+}
+
+priv fn lt_first_text(message: AgentMessage) -> str {
+    match message {
+        .Assistant(m) => {
+            match m.content.get_view(0) {
+                .Some(.Text { text }) => text.clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn lt_event_name(event: AgentEvent) -> str {
+    match event {
+        .AgentStart => "agent_start",
+        .AgentEnd { .. } => "agent_end",
+        .TurnStart => "turn_start",
+        .TurnEnd { .. } => "turn_end",
+        .MessageStart { .. } => "message_start",
+        .MessageUpdate { .. } => "message_update",
+        .MessageEnd { .. } => "message_end",
+        .ToolExecutionStart { .. } => "tool_execution_start",
+        .ToolExecutionUpdate { .. } => "tool_execution_update",
+        .ToolExecutionEnd { .. } => "tool_execution_end",
+    }
+}
+
+priv fn lt_event_names() -> Vec<str> needs { EventLog } {
+    let names: Vec<str> = Vec.new()
+    for event in EventLog.events() {
+        names.push(lt_event_name(event))
+    }
+    names
+}
+
+test "plain prompt emits lifecycle and streams assistant response" {
+    let model = lt_model()
+    let deltas: Vec<AssistantDelta> = Vec.new()
+    deltas.push(AssistantDelta.Text { index: 0, delta: "hel" })
+    deltas.push(AssistantDelta.Text { index: 0, delta: "lo" })
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas, message: ModelScript.text("hello", model.clone()).message })
+
+    let tool_specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(
+            move prompts,
+            AgentContext.new(Vec.new()),
+            AgentLoopConfig.new(model.clone()),
+        )?
+        assert result.len() == 2
+        assert lt_first_text(result[1].clone()) == "hello"
+
+        let names = lt_event_names()
+        assert names == [
+            "agent_start",
+            "turn_start",
+            "message_start",
+            "message_end",
+            "message_start",
+            "message_update",
+            "message_update",
+            "message_end",
+            "turn_end",
+            "agent_end",
+        ]
+        assert ModelProbe.open_count() == 1
+        let requests = ModelProbe.requests()
+        assert requests.len() == 1
+        assert requests[0].model.id == "test-model"
+        assert requests[0].messages.len() == 1
+    }
+}
+
+test "error response ends run without tool execution" {
+    let model = lt_model()
+    let message = ModelScript.text("", model.clone()).message
+    message.stop_reason = .Error
+    message.error_message = .Some("provider failed")
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas: Vec.new(), message })
+    let tool_specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(
+            move prompts,
+            AgentContext.new(Vec.new()),
+            AgentLoopConfig.new(model.clone()),
+        )?
+        assert result.len() == 2
+        let names = lt_event_names()
+        assert names[names.len() - 2] == "turn_end"
+        assert names[names.len() - 1] == "agent_end"
+        assert ToolProbe.calls().len() == 0
+    }
+}
+
+test "continue rejects empty and assistant-tail context" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    let tool_specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let empty_failed = try {
+            let _ = run_agent_loop_continue(AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+            false
+        } catch {
+            AgentError { .. } => true
+        }
+        assert empty_failed
+        let messages: Vec<AgentMessage> = Vec.new()
+        messages.push(AgentMessage.Assistant(ModelScript.text("done", model.clone()).message))
+        let tail_failed = try {
+            let _ = run_agent_loop_continue(AgentContext.new(move messages), AgentLoopConfig.new(model.clone()))?
+            false
+        } catch {
+            AgentError { .. } => true
+        }
+        assert tail_failed
+    }
+}
+
+priv fn lt_is_tool_result(message: AgentMessage) -> bool {
+    match message {
+        .ToolResult(_) => true,
+        _ => false,
+    }
+}
+
+priv fn lt_tool_result_text(message: AgentMessage) -> str {
+    match message {
+        .ToolResult(m) => {
+            match m.content.get_view(0) {
+                .Some(.Text { text }) => text.clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn lt_tool_result_error(message: AgentMessage) -> bool {
+    match message {
+        .ToolResult(m) => m.is_error,
+        _ => false,
+    }
+}
+
+priv fn lt_user_text(message: AgentMessage) -> str {
+    match message {
+        .User(m) => {
+            match m.content.get_view(0) {
+                .Some(.Text { text }) => text.clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn lt_tool_event_names() -> Vec<str> needs { EventLog } {
+    let out: Vec<str> = Vec.new()
+    for event in EventLog.events() {
+        match event {
+            .ToolExecutionStart { tool_name, .. } => out.push("start:${tool_name.clone()}"),
+            .ToolExecutionEnd { tool_name, .. } => out.push("end:${tool_name.clone()}"),
+            .MessageStart { message } => {
+                match message {
+                    .ToolResult(m) => out.push("result:${m.tool_name.clone()}"),
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn lt_specs() -> Vec<ToolSpec> {
+    let specs: Vec<ToolSpec> = Vec.new()
+    specs.push(ToolSpec.new("echo", "Echo", "Echo text"))
+    specs
+}
+
+priv fn lt_call(id: str, name: str, args: str) -> ToolCall {
+    ToolCall { id: id.clone(), name: name.clone(), arguments_json: args.clone() }
+}
+
+priv fn lt_tool_scripts() -> Vec<ToolScript> {
+    let scripts: Vec<ToolScript> = Vec.new()
+    scripts.push(ToolScript.ok("c1", ToolResult.text("r1")))
+    scripts.push(ToolScript.ok("c2", ToolResult.text("r2")))
+    scripts
+}
+
+layer LtBlockHooks: AgentHooks {
+    fn before_tool_call(ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> {
+        if ctx.tool_call.name == "echo" {
+            return .Some(BeforeToolCallDecision.block("blocked", false))
+        }
+        Option.None
+    }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+layer LtAfterHooks: AgentHooks {
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> {
+        .Some(AfterToolCallOverride.result_only(ToolResult.text("overridden")))
+    }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+layer LtFinishEndHooks: AgentHooks {
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .Some(.End) }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+layer LtFinishContinueHooks: AgentHooks {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> {
+        std.sync.Mutex.with<u64, Option<TurnDecision>>(calls, |mut n: u64| -> Option<TurnDecision> {
+            if n == 0 {
+                n = 1
+                .Some(.Continue)
+            } else {
+                .None
+            }
+        })
+    }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+priv fn lt_injected_update() -> TurnUpdate {
+    let messages: Vec<AgentMessage> = Vec.new()
+    messages.push(AgentMessage.System(SystemMessage { content: "injected", timestamp_ms: 7 }))
+    let next_model = ModelSpec {
+        id: "next-model",
+        name: "Next",
+        provider: "test",
+        api: "mock",
+        context_window: 0,
+        max_tokens: 0,
+    }
+    TurnUpdate {
+        context: .None,
+        messages,
+        model: .Some(next_model),
+        thinking_level: .Some(.High),
+    }
+}
+
+layer LtPrepareNextHooks: AgentHooks {
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> {
+        .Some(lt_injected_update())
+    }
+}
+
+layer LtPrepareRequestHooks: AgentHooks {
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> {
+        let messages: Vec<AgentMessage> = Vec.new()
+        messages.push(AgentMessage.System(SystemMessage { content: "prepared", timestamp_ms: 8 }))
+        let next_model = ModelSpec {
+            id: "prepared-model",
+            name: "Prepared",
+            provider: "test",
+            api: "mock",
+            context_window: 0,
+            max_tokens: 0,
+        }
+        .Some(TurnUpdate {
+            context: .Some(AgentContext.new(move messages)),
+            messages: Vec.new(),
+            model: .Some(next_model),
+            thinking_level: .None,
+        })
+    }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+test "sequential tool call emits start end result and continues" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{\"text\":\"hi\"}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    tool_scripts.push(ToolScript.ok("c1", ToolResult.text("echoed")))
+    let config = AgentLoopConfig.new(model.clone())
+    config.tool_execution = .Sequential
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 4
+        assert lt_is_tool_result(result[2].clone())
+        assert lt_tool_result_text(result[2].clone()) == "echoed"
+        assert lt_tool_result_error(result[2].clone()) == false
+        assert lt_first_text(result[3].clone()) == "done"
+        assert ToolProbe.calls().len() == 1
+        assert ModelProbe.open_count() == 2
+        let requests = ModelProbe.requests()
+        assert requests[1].messages.len() == 3
+        let tool_events = lt_tool_event_names()
+        assert tool_events == ["start:echo", "end:echo", "result:echo"]
+    }
+}
+
+test "parallel batch starts all tools before results in source order" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    calls.push(lt_call("c2", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts = lt_tool_scripts()
+    let config = AgentLoopConfig.new(model.clone())
+    config.tool_execution = .Parallel
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 5
+        assert lt_tool_result_text(result[2].clone()) == "r1"
+        assert lt_tool_result_text(result[3].clone()) == "r2"
+        assert lt_first_text(result[4].clone()) == "done"
+        assert ToolProbe.calls().len() == 2
+        let tool_events = lt_tool_event_names()
+        assert tool_events[0] == "start:echo"
+        assert tool_events[1] == "start:echo"
+    }
+}
+
+test "per-tool sequential execution mode forces sequential batch" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    calls.push(lt_call("c2", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let spec = ToolSpec.new("echo", "Echo", "Echo text")
+    spec.execution_mode = .Some(.Sequential)
+    specs.push(spec)
+    let tool_scripts = lt_tool_scripts()
+    let config = AgentLoopConfig.new(model.clone())
+    config.tool_execution = .Parallel
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 5
+        let tool_events = lt_tool_event_names()
+        assert tool_events == ["start:echo", "end:echo", "result:echo", "start:echo", "end:echo", "result:echo"]
+    }
+}
+
+test "before tool hook blocks execution" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts = lt_tool_scripts()
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtBlockHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 4
+        assert lt_tool_result_error(result[2].clone())
+        assert lt_tool_result_text(result[2].clone()) == "blocked"
+        assert ToolProbe.calls().len() == 0
+    }
+}
+
+test "after tool hook replaces result" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts = lt_tool_scripts()
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtAfterHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert lt_tool_result_text(result[2].clone()) == "overridden"
+        assert lt_tool_result_error(result[2].clone()) == false
+        assert ToolProbe.calls().len() == 1
+    }
+}
+
+test "missing tool and thrown tool become error results and loop continues" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("m1", "missing", "{}"))
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    tool_scripts.push(ToolScript.fail("c1", "boom"))
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 5
+        assert lt_tool_result_error(result[2].clone())
+        assert lt_tool_result_text(result[2].clone()).contains("missing")
+        assert lt_tool_result_error(result[3].clone())
+        assert lt_tool_result_text(result[3].clone()) == "boom"
+        assert ToolProbe.calls().len() == 1
+        assert lt_first_text(result[4].clone()) == "done"
+    }
+}
+
+test "truncated length response fails all tool calls without executing them" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    calls.push(lt_call("c2", "echo", "{}"))
+    let first = ModelScript.tool_calls(move calls, model.clone())
+    first.message.stop_reason = .Length
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(first)
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts = lt_tool_scripts()
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 5
+        assert ToolProbe.calls().len() == 0
+        assert lt_tool_result_error(result[2].clone())
+        assert lt_tool_result_error(result[3].clone())
+        assert lt_tool_result_text(result[2].clone()).contains("output token limit")
+        assert lt_first_text(result[4].clone()) == "done"
+    }
+}
+
+test "terminate only stops when every result in batch terminates" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    calls.push(lt_call("c2", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let first_result = ToolResult.text("r1")
+    first_result.terminate = true
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    tool_scripts.push(ToolScript.ok("c1", first_result))
+    tool_scripts.push(ToolScript.ok("c2", ToolResult.text("r2")))
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let config = AgentLoopConfig.new(model.clone())
+        config.tool_execution = .Sequential
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 5
+        assert ModelProbe.open_count() == 2
+        assert lt_first_text(result[4].clone()) == "done"
+    }
+}
+
+test "all terminating results end run before another model call" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    calls.push(lt_call("c2", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("unused", model.clone()))
+    let specs = lt_specs()
+    let first_result = ToolResult.text("r1")
+    first_result.terminate = true
+    let second_result = ToolResult.text("r2")
+    second_result.terminate = true
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    tool_scripts.push(ToolScript.ok("c1", first_result))
+    tool_scripts.push(ToolScript.ok("c2", second_result))
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let config = AgentLoopConfig.new(model.clone())
+        config.tool_execution = .Sequential
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 4
+        assert ModelProbe.open_count() == 1
+    }
+}
+
+test "finish turn end stops immediately" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtFinishEndHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 2
+        assert ModelProbe.open_count() == 1
+    }
+}
+
+test "finish turn continue forces one more context request" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtFinishContinueHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 3
+        assert ModelProbe.open_count() == 2
+        assert lt_first_text(result[2].clone()) == "second"
+    }
+}
+
+test "prepare next turn can replace model and inject messages" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts = lt_tool_scripts()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtPrepareNextHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let config = AgentLoopConfig.new(model.clone())
+        config.tool_execution = .Sequential
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert result.len() == 5
+        let injected = result[3].clone()
+        assert injected is .System(_)
+        let requests = ModelProbe.requests()
+        assert requests.len() == 2
+        assert requests[1].model.id == "next-model"
+        assert requests[1].thinking_level == .High
+        let injected_req = requests[1].messages.get_view(3)
+        assert injected_req is .Some(.System(_))
+    }
+}
+
+test "prepare request can replace model and context" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("answer", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtPrepareRequestHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 2
+        let requests = ModelProbe.requests()
+        assert requests[0].model.id == "prepared-model"
+        assert requests[0].messages.len() == 1
+        let first_req = requests[0].messages.get_view(0)
+        assert first_req is .Some(.System(_))
+    }
+}
+
+test "steering message queued after turn is injected before next model call" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    let steering: Vec<Vec<AgentMessage>> = Vec.new()
+    let empty_batch: Vec<AgentMessage> = Vec.new()
+    steering.push(empty_batch)
+    let steer_batch: Vec<AgentMessage> = Vec.new()
+    steer_batch.push(lt_user("steer"))
+    steering.push(steer_batch)
+    let follows: Vec<Vec<AgentMessage>> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Scripted(move steering, move follows),
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 4
+        assert lt_user_text(result[2].clone()) == "steer"
+        assert ModelProbe.open_count() == 2
+        let requests = ModelProbe.requests()
+        assert requests[1].messages.len() == 3
+    }
+}
+
+test "follow up message queued after agent would stop starts another turn" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    let steering: Vec<Vec<AgentMessage>> = Vec.new()
+    steering.push(Vec.new())
+    steering.push(Vec.new())
+    let follows: Vec<Vec<AgentMessage>> = Vec.new()
+    let follow_batch: Vec<AgentMessage> = Vec.new()
+    follow_batch.push(lt_user("follow"))
+    follows.push(follow_batch)
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Scripted(move steering, move follows),
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 4
+        assert lt_user_text(result[2].clone()) == "follow"
+        assert ModelProbe.open_count() == 2
+    }
+}
+
+test "pre-cancelled run ends with aborted assistant message" {
+    let model = lt_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("unused", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Memory,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        AgentCancel.cancel()
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
+        assert result.len() == 2
+        match result[1] {
+            .Assistant(m) => {
+                assert m.stop_reason == .Aborted
+                assert m.error_message is .Some(_)
+            },
+            _ => fail AgentError.new("expected assistant message"),
+        }
+    }
+}

@@ -1,0 +1,290 @@
+namespace agent_core
+
+priv fn at_model() -> ModelSpec {
+    ModelSpec {
+        id: "test-model",
+        name: "Test Model",
+        provider: "test",
+        api: "mock",
+        context_window: 4096,
+        max_tokens: 512,
+    }
+}
+
+priv fn at_user(text: str) -> AgentMessage {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: text.clone() })
+    AgentMessage.User(UserMessage { content, timestamp_ms: 1 })
+}
+
+priv fn at_content_text(content: Vec<Content>) -> str {
+    match content.get_view(0) {
+        .Some(.Text { text }) => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn at_last_text(agent: Agent) -> str {
+    let last = agent.state.messages.get_view(agent.state.messages.len() - 1)
+    match last {
+        .Some(.Assistant(m)) => at_content_text(m.content),
+        _ => "",
+    }
+}
+
+priv fn at_system_text(message: AgentMessage) -> str {
+    match message {
+        .System(m) => m.content.clone(),
+        _ => "",
+    }
+}
+
+test "new prepends system prompt and prompt_text drives the loop" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("hello", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config = AgentConfig.new(model.clone())
+        config.system_prompt = .Some("You are helpful.")
+        let agent = Agent.new(move config)
+        assert agent.state.messages.len() == 1
+        assert at_system_text(agent.state.messages[0].clone()) == "You are helpful."
+        assert agent.state.is_streaming == false
+        Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.messages.len() == 3
+        assert agent.state.is_streaming == false
+        assert at_last_text(agent) == "hello"
+        let requests = ModelProbe.requests()
+        assert requests.len() == 1
+        assert requests[0].messages.len() == 2
+        let first_message = requests[0].messages.get_view(0)
+        assert first_message is .Some(.System(_))
+    }
+}
+
+test "reset keeps system baseline and clears state and queues" {
+    let model = at_model()
+    let message = ModelScript.text("", model.clone()).message
+    message.stop_reason = .Error
+    message.error_message = .Some("bad")
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas: Vec.new(), message })
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config = AgentConfig.new(model.clone())
+        config.system_prompt = .Some("baseline")
+        let agent = Agent.new(move config)
+        Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.messages.len() == 3
+        assert agent.state.error_message is .Some(_)
+        Agent.steer(agent, at_user("queued"))
+        assert Agent.has_queued_messages(agent)
+        Agent.reset(mut agent)?
+        assert agent.state.messages.len() == 1
+        assert at_system_text(agent.state.messages[0].clone()) == "baseline"
+        assert agent.state.error_message is .None
+        assert agent.state.is_streaming == false
+        assert Agent.has_queued_messages(agent) == false
+    }
+}
+
+test "model open failure becomes failure assistant message" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config = AgentConfig.new(model.clone())
+        let agent = Agent.new(move config)
+        Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.messages.len() == 2
+        let failed = agent.state.messages.get_view(1)
+        assert failed is .Some(.Assistant(_))
+        assert agent.state.error_message is .Some(_)
+        assert agent.state.is_streaming == false
+    }
+}
+
+test "queue api delegates modes peek clear and follow up" {
+    provide { AgentQueues.Memory } {
+        let config = AgentConfig.new(at_model())
+        let agent = Agent.new(move config)
+        assert Agent.steering_mode(agent) == .OneAtATime
+        Agent.set_steering_mode(agent, .All)
+        assert Agent.steering_mode(agent) == .All
+        Agent.set_follow_up_mode(agent, .All)
+        assert Agent.follow_up_mode(agent) == .All
+        Agent.steer(agent, at_user("s1"))
+        Agent.steer(agent, at_user("s2"))
+        let peeked = Agent.peek_queued_messages(agent)
+        assert peeked.len() == 2
+        Agent.follow_up(agent, at_user("f1"))
+        assert Agent.has_queued_messages(agent)
+        Agent.clear_steering_queue(agent)
+        let follow_peek = Agent.peek_queued_messages(agent)
+        assert follow_peek.len() == 1
+        Agent.clear_all_queues(agent)
+        assert Agent.has_queued_messages(agent) == false
+    }
+}
+
+test "continue from user tail runs another model call" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("reply", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config = AgentConfig.new(model.clone())
+        let initial: Vec<AgentMessage> = Vec.new()
+        initial.push(at_user("hello"))
+        config.messages = initial
+        let agent = Agent.new(move config)
+        Agent.continue(mut agent)?
+        assert agent.state.messages.len() == 2
+        assert at_last_text(agent) == "reply"
+        assert ModelProbe.open_count() == 1
+    }
+}
+
+test "continue rejects empty and assistant-tail without queued input" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let empty_config = AgentConfig.new(model.clone())
+        empty_config.system_prompt = .Some("only system")
+        let empty_agent = Agent.new(move empty_config)
+        let empty_failed = try {
+            Agent.continue(mut empty_agent)?
+            false
+        } catch {
+            AgentError { message } => message.contains("No messages")
+        }
+        assert empty_failed
+        let assistant_config = AgentConfig.new(model.clone())
+        let initial: Vec<AgentMessage> = Vec.new()
+        initial.push(AgentMessage.Assistant(ModelScript.text("done", model.clone()).message))
+        assistant_config.messages = initial
+        let assistant_agent = Agent.new(move assistant_config)
+        let assistant_failed = try {
+            Agent.continue(mut assistant_agent)?
+            false
+        } catch {
+            AgentError { message } => message.contains("assistant")
+        }
+        assert assistant_failed
+    }
+}
+
+test "continue from assistant tail falls back to steering queue" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let agent = Agent.new(AgentConfig.new(model.clone()))
+        Agent.prompt_text(mut agent, "hi")?
+        Agent.steer(agent, at_user("steered"))
+        Agent.continue(mut agent)?
+        assert agent.state.messages.len() == 4
+        assert at_last_text(agent) == "second"
+        assert ModelProbe.open_count() == 2
+        let requests = ModelProbe.requests()
+        assert requests[1].messages.len() == 3
+    }
+}
+
+test "continue from assistant tail falls back to follow up queue" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    scripts.push(ModelScript.text("second", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let agent = Agent.new(AgentConfig.new(model.clone()))
+        Agent.prompt_text(mut agent, "hi")?
+        Agent.follow_up(agent, at_user("followed"))
+        Agent.continue(mut agent)?
+        assert agent.state.messages.len() == 4
+        assert at_last_text(agent) == "second"
+        assert ModelProbe.open_count() == 2
+    }
+}

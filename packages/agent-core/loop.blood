@@ -1,0 +1,718 @@
+namespace agent_core
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn emit_event(event: AgentEvent) needs { AgentEvents } fails { AgentError } {
+    AgentEvents.emit(event)?
+}
+
+priv fn failed_assistant(move model: ModelSpec, stop_reason: StopReason, message: str) -> AssistantMessage needs { std.sys.Clock } {
+    let out = AssistantMessage.empty(move model, stop_reason)
+    out.error_message = .Some(message.clone())
+    out.timestamp_ms = now_ms()
+    out
+}
+
+priv fn ensure_content_count(mut content: Vec<Content>, count: u64) {
+    if content.len() < count {
+        content.reserve(count - content.len())
+        while content.len() < count {
+            content.push(Content.Text { text: "" })
+        }
+    }
+}
+
+priv fn apply_delta(move message: AssistantMessage, move change: AssistantDelta) -> AssistantMessage {
+    let out = message
+    match change {
+        .Text { index, delta } => {
+            ensure_content_count(mut out.content, index + 1)
+            let current = out.content.get_cloned(index) ?? Content.Text { text: "" }
+            match current {
+                .Text { text } => {
+                    let combined = text
+                    combined.push(delta)
+                    out.content[index] = Content.Text { text: combined }
+                },
+                _ => {
+                    out.content[index] = Content.Text { text: delta.clone() }
+                },
+            }
+        },
+        .Thinking { index, delta } => {
+            ensure_content_count(mut out.content, index + 1)
+            let current = out.content.get_cloned(index) ?? Content.Text { text: "" }
+            match current {
+                .Thinking { text, signature } => {
+                    let combined = text
+                    combined.push(delta)
+                    out.content[index] = Content.Thinking { text: combined, signature }
+                },
+                _ => {
+                    out.content[index] = Content.Thinking { text: delta.clone(), signature: .None }
+                },
+            }
+        },
+        .ToolCallStart { index, id, name } => {
+            ensure_content_count(mut out.content, index + 1)
+            out.content[index] = Content.ToolCall {
+                call: ToolCall { id, name, arguments_json: "" },
+            }
+        },
+        .ToolCallDelta { index, delta } => {
+            ensure_content_count(mut out.content, index + 1)
+            let current = out.content.get_cloned(index) ?? Content.Text { text: "" }
+            match current {
+                .ToolCall { call } => {
+                    let updated = ToolCall {
+                        id: call.id,
+                        name: call.name,
+                        arguments_json: call.arguments_json,
+                    }
+                    updated.arguments_json.push(delta)
+                    out.content[index] = Content.ToolCall { call: updated }
+                },
+                _ => {
+                    out.content[index] = Content.ToolCall {
+                        call: ToolCall { id: "", name: "", arguments_json: delta.clone() },
+                    }
+                },
+            }
+        },
+        .ToolCallEnd { index, tool_call } => {
+            ensure_content_count(mut out.content, index + 1)
+            out.content[index] = Content.ToolCall { call: tool_call }
+        },
+    }
+    out
+}
+
+priv fn stream_assistant_response(
+    context: AgentContext,
+    config: AgentLoopConfig,
+) -> AssistantMessage
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentCancel, std.sys.Clock }
+fails { AgentError } {
+    let transformed = ContextPolicy.transform(context.messages.clone())
+    let llm_messages = ContextPolicy.to_llm(move transformed)
+    let tools = ToolRuntime.specs()
+    let request = ModelRequest {
+        model: config.model.clone(),
+        messages: llm_messages,
+        tools,
+        thinking_level: config.thinking_level,
+        session_id: config.session_id.clone(),
+    }
+    let open_result = try Model.open(request)
+    let turn = match open_result {
+        .Ok(value) => value,
+        .Err(error) => {
+            let stop_reason: StopReason = if AgentCancel.is_cancelled() {
+                StopReason.Aborted
+            } else {
+                StopReason.Error
+            }
+            let failure = failed_assistant(config.model.clone(), stop_reason, error.message)
+            emit_event(AgentEvent.MessageStart { message: AgentMessage.Assistant(failure.clone()) })?
+            emit_event(AgentEvent.MessageEnd { message: AgentMessage.Assistant(failure.clone()) })?
+            return failure
+        },
+    }
+    defer Model.close(turn)
+
+    let partial = AssistantMessage.empty(config.model.clone(), .Pending)
+    partial.timestamp_ms = now_ms()
+    emit_event(AgentEvent.MessageStart { message: AgentMessage.Assistant(partial.clone()) })?
+
+    let done = false
+    let final_message = AssistantMessage.empty(config.model.clone(), .Error)
+    while !done {
+        if AgentCancel.is_cancelled() {
+            final_message = failed_assistant(config.model.clone(), .Aborted, "Operation aborted")
+            done = true
+        } else {
+            let next_result = try Model.next(turn)
+            match next_result {
+                .Err(error) => {
+                    final_message = failed_assistant(config.model.clone(), .Error, error.message)
+                    done = true
+                },
+                .Ok(next) => {
+                    match next {
+                        .Some(.Delta { delta }) => {
+                            let updated = apply_delta(partial.clone(), delta.clone())
+                            partial = updated
+                            emit_event(AgentEvent.MessageUpdate {
+                                message: AgentMessage.Assistant(partial.clone()),
+                                delta,
+                            })?
+                        },
+                        .Some(.Final { message }) => {
+                            final_message = message
+                            done = true
+                        },
+                        .None => {
+                            final_message = failed_assistant(
+                                config.model.clone(),
+                                .Error,
+                                "Model stream ended without a final assistant message",
+                            )
+                            done = true
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    if final_message.timestamp_ms == 0 {
+        final_message.timestamp_ms = now_ms()
+    }
+    emit_event(AgentEvent.MessageEnd { message: AgentMessage.Assistant(final_message.clone()) })?
+    final_message
+}
+
+priv fn tool_spec_by_name(specs: Vec<ToolSpec>, name: str) -> Option<ToolSpec> {
+    for spec in specs {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    Option.None
+}
+
+priv enum PreparedCallState {
+    Immediate { outcome: ToolOutcome },
+    Ready { prepared: PreparedToolCall },
+}
+
+priv fn immediate_outcome(call: ToolCall, result: ToolResult) -> ToolOutcome {
+    let is_error = result.is_error
+    ToolOutcome {
+        tool_call: call.clone(),
+        result: result.clone(),
+        is_error,
+        duration_ms: .None,
+    }
+}
+
+priv fn prepare_tool_call(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    call: ToolCall,
+    specs: Vec<ToolSpec>,
+) -> PreparedCallState
+needs { ToolRuntime, AgentHooks } {
+    if tool_spec_by_name(specs, call.name) is .None {
+        let message = AgentHooks.missing_tool_error(call) ?? "Tool ${call.name} not found"
+        return PreparedCallState.Immediate {
+            outcome: immediate_outcome(call, ToolResult.error(message)),
+        }
+    }
+
+    let prepare_result = try ToolRuntime.prepare(call)
+    let prepared = match prepare_result {
+        .Ok(p) => p,
+        .Err(error) => {
+            return PreparedCallState.Immediate {
+                outcome: immediate_outcome(call, ToolResult.error(error.message)),
+            }
+        },
+    }
+
+    let ctx = BeforeToolCallContext {
+        assistant_message: assistant_message.clone(),
+        tool_call: call.clone(),
+        args: prepared.args.clone(),
+        context: context.clone(),
+    }
+    let decision_result = try AgentHooks.before_tool_call(ctx)
+    let decision = match decision_result {
+        .Ok(d) => d,
+        .Err(error) => {
+            return PreparedCallState.Immediate {
+                outcome: immediate_outcome(call, ToolResult.error(error.message)),
+            }
+        },
+    }
+    if decision is .Some(d) && d.block {
+        let message = d.reason ?? "Tool execution was blocked"
+        let result = ToolResult.error(message)
+        result.terminate = d.terminate
+        return PreparedCallState.Immediate {
+            outcome: immediate_outcome(call, result),
+        }
+    }
+    PreparedCallState.Ready { prepared }
+}
+
+priv fn emit_tool_start(call: ToolCall) needs { AgentEvents } fails { AgentError } {
+    emit_event(AgentEvent.ToolExecutionStart {
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments_json: call.arguments_json.clone(),
+    })?
+}
+
+priv fn emit_tool_end(outcome: ToolOutcome) needs { AgentEvents } fails { AgentError } {
+    emit_event(AgentEvent.ToolExecutionEnd {
+        tool_call_id: outcome.tool_call.id.clone(),
+        tool_name: outcome.tool_call.name.clone(),
+        result: outcome.result.clone(),
+        is_error: outcome.is_error,
+        duration_ms: outcome.duration_ms,
+    })?
+}
+
+priv fn execute_prepared_call(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    call: ToolCall,
+    prepared: PreparedToolCall,
+) -> ToolOutcome
+needs { ToolRuntime, AgentEvents, AgentHooks, std.sys.Clock }
+fails { AgentError } {
+    let started = std.sys.Clock.now()
+    let execute_result = try ToolRuntime.execute(call, prepared.args)
+    let result = match execute_result {
+        .Ok(value) => value,
+        .Err(error) => ToolResult.error(error.message),
+    }
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+    let executed_result = result.clone()
+    let executed_is_error = executed_result.is_error
+    let after_ctx = AfterToolCallContext {
+        assistant_message: assistant_message.clone(),
+        tool_call: call.clone(),
+        args: prepared.args.clone(),
+        result: executed_result,
+        is_error: executed_is_error,
+        duration_ms: .Some(elapsed_ms),
+        context: context.clone(),
+    }
+    let after_result = try AgentHooks.after_tool_call(after_ctx)
+    match after_result {
+        .Ok(maybe_override) => {
+            match maybe_override {
+                .Some(override_value) => {
+                    match move override_value.result {
+                        .Some(new_result) => { result = new_result },
+                        .None => (),
+                    }
+                    match move override_value.is_error {
+                        .Some(flag) => { result.is_error = flag },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Err(error) => {
+            result = ToolResult.error(error.message)
+        },
+    }
+    let is_error = result.is_error
+    let outcome = ToolOutcome {
+        tool_call: call.clone(),
+        result,
+        is_error,
+        duration_ms: .Some(elapsed_ms),
+    }
+    emit_tool_end(outcome)?
+    outcome
+}
+
+priv fn emit_tool_result_message(outcome: ToolOutcome) -> ToolResultMessage needs { AgentEvents, std.sys.Clock } fails { AgentError } {
+    let message = ToolResultMessage {
+        tool_call_id: outcome.tool_call.id.clone(),
+        tool_name: outcome.tool_call.name.clone(),
+        content: outcome.result.content.clone(),
+        is_error: outcome.is_error,
+        timestamp_ms: now_ms(),
+        duration_ms: outcome.duration_ms,
+    }
+    emit_event(AgentEvent.MessageStart { message: AgentMessage.ToolResult(message.clone()) })?
+    emit_event(AgentEvent.MessageEnd { message: AgentMessage.ToolResult(message.clone()) })?
+    message
+}
+
+priv struct ToolBatch {
+    messages: Vec<ToolResultMessage>,
+    terminate: bool,
+}
+
+priv fn execute_tool_calls_sequential(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    move calls: Vec<ToolCall>,
+    specs: Vec<ToolSpec>,
+) -> ToolBatch
+needs { ToolRuntime, AgentEvents, AgentHooks, std.sys.Clock }
+fails { AgentError } {
+    let messages: Vec<ToolResultMessage> = Vec.new()
+    let all_terminate: bool = true
+    let count: u64 = 0
+    for call in move calls {
+        emit_tool_start(call)?
+        let state = prepare_tool_call(context, assistant_message, call, specs)
+        let outcome = match state {
+            .Immediate { outcome } => {
+                emit_tool_end(outcome)?
+                outcome
+            },
+            .Ready { prepared } => {
+                execute_prepared_call(context, assistant_message, call, prepared)?
+            },
+        }
+        if !outcome.result.terminate {
+            all_terminate = false
+        }
+        let message = emit_tool_result_message(outcome)?
+        messages.push(move message)
+        count += 1
+    }
+    ToolBatch {
+        messages,
+        terminate: count > 0 && all_terminate,
+    }
+}
+
+priv fn fail_truncated_tool_calls(
+    move calls: Vec<ToolCall>,
+) -> ToolBatch
+needs { AgentEvents, std.sys.Clock }
+fails { AgentError } {
+    let messages: Vec<ToolResultMessage> = Vec.new()
+    for call in move calls {
+        emit_tool_start(call)?
+        let message = "Tool call \"${call.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+        let outcome = immediate_outcome(call, ToolResult.error(message))
+        emit_tool_end(outcome)?
+        let result_message = emit_tool_result_message(outcome)?
+        messages.push(move result_message)
+    }
+    ToolBatch { messages, terminate: false }
+}
+
+priv enum ParallelJob {
+    Immediate { outcome: ToolOutcome },
+    Ready { call: ToolCall, prepared: PreparedToolCall },
+}
+
+priv fn any_tool_requires_sequential(specs: Vec<ToolSpec>, calls: Vec<ToolCall>) -> bool {
+    for call in calls {
+        if tool_spec_by_name(specs, call.name) is .Some(spec) {
+            if spec.execution_mode is .Some(.Sequential) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn execute_tool_calls_parallel(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    move calls: Vec<ToolCall>,
+    specs: Vec<ToolSpec>,
+) -> ToolBatch
+needs { ToolRuntime, AgentEvents, AgentHooks, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    let jobs: Vec<ParallelJob> = Vec.new()
+    for call in move calls {
+        emit_tool_start(call)?
+        let state = prepare_tool_call(context, assistant_message, call, specs)
+        match state {
+            .Immediate { outcome } => {
+                emit_tool_end(outcome)?
+                jobs.push(ParallelJob.Immediate { outcome })
+            },
+            .Ready { prepared } => {
+                jobs.push(ParallelJob.Ready { call, prepared })
+            },
+        }
+    }
+
+    let outcomes = std.tasks.par_map<ParallelJob, ToolOutcome>(
+        jobs.view_of(),
+        |job: ParallelJob| -> ToolOutcome {
+            match job {
+                .Immediate { outcome } => outcome.clone(),
+                .Ready { call, prepared } => {
+                    let result = try execute_prepared_call(
+                        context,
+                        assistant_message,
+                        call,
+                        prepared,
+                    )
+                    match result {
+                        .Ok(outcome) => outcome,
+                        .Err(error) => immediate_outcome(call, ToolResult.error(error.message)),
+                    }
+                },
+            }
+        },
+    )
+
+    let messages: Vec<ToolResultMessage> = Vec.new()
+    let all_terminate: bool = true
+    let count: u64 = 0
+    for outcome in move outcomes {
+        if !outcome.result.terminate {
+            all_terminate = false
+        }
+        let message = emit_tool_result_message(outcome)?
+        messages.push(move message)
+        count += 1
+    }
+    ToolBatch {
+        messages,
+        terminate: count > 0 && all_terminate,
+    }
+}
+
+priv fn execute_tool_calls(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    move calls: Vec<ToolCall>,
+    config: AgentLoopConfig,
+) -> ToolBatch
+needs { ToolRuntime, AgentEvents, AgentHooks, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    let specs = ToolRuntime.specs()
+    let sequential = config.tool_execution == .Sequential || any_tool_requires_sequential(specs, calls)
+    if sequential {
+        return execute_tool_calls_sequential(context, assistant_message, move calls, specs)?
+    }
+    execute_tool_calls_parallel(context, assistant_message, move calls, specs)?
+}
+
+priv fn collect_tool_calls(content: Vec<Content>) -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = Vec.new()
+    for block in content {
+        match block {
+            .ToolCall { call } => calls.push(call.clone()),
+            _ => (),
+        }
+    }
+    calls
+}
+
+priv fn apply_turn_update(
+    mut context: AgentContext,
+    mut config: AgentLoopConfig,
+    move update: TurnUpdate,
+) -> Vec<AgentMessage> {
+    match move update.context {
+        .Some(next_context) => { context = next_context },
+        .None => (),
+    }
+    match move update.model {
+        .Some(next_model) => { config.model = next_model },
+        .None => (),
+    }
+    match move update.thinking_level {
+        .Some(level) => { config.thinking_level = level },
+        .None => (),
+    }
+    update.messages
+}
+
+pub fn run_agent_loop(
+    move prompts: Vec<AgentMessage>,
+    move context: AgentContext,
+    move config: AgentLoopConfig,
+) -> Vec<AgentMessage>
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    emit_event(AgentEvent.AgentStart)?
+    emit_event(AgentEvent.TurnStart)?
+
+    let current_context = context
+    let new_messages: Vec<AgentMessage> = Vec.new()
+    for message in move prompts {
+        emit_event(AgentEvent.MessageStart { message: message.clone() })?
+        emit_event(AgentEvent.MessageEnd { message: message.clone() })?
+        current_context.messages.push(message.clone())
+        new_messages.push(message)
+    }
+    run_loop(move current_context, move config, move new_messages)?
+}
+
+pub fn run_agent_loop_continue(
+    move context: AgentContext,
+    move config: AgentLoopConfig,
+) -> Vec<AgentMessage>
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    if context.messages.is_empty() {
+        fail AgentError.new("Cannot continue: no messages in context")
+    }
+    let last = context.messages.get_view(context.messages.len() - 1) ?? AgentMessage.Custom { kind: "", content: Vec.new(), timestamp_ms: 0 }
+    if last is .Assistant(_) {
+        fail AgentError.new("Cannot continue from message role: assistant")
+    }
+    emit_event(AgentEvent.AgentStart)?
+    emit_event(AgentEvent.TurnStart)?
+    run_loop(move context, move config, Vec.new())?
+}
+
+priv fn run_loop(
+    move initial_context: AgentContext,
+    move initial_config: AgentLoopConfig,
+    move initial_new_messages: Vec<AgentMessage>,
+) -> Vec<AgentMessage>
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    let current_context = initial_context
+    let config = initial_config
+    let new_messages = initial_new_messages
+    let last_completed_turn: Option<TurnContext> = .None
+    let explicit_continuation = false
+    let pending: Vec<AgentMessage> = if config.skip_initial_steering {
+        config.skip_initial_steering = false
+        Vec.new()
+    } else {
+        AgentQueues.take_steering()
+    }
+
+    let done = false
+    while !done {
+        let has_more_tool_calls = true
+        while has_more_tool_calls || !pending.is_empty() {
+            let prepared_messages: Vec<AgentMessage> = Vec.new()
+            if last_completed_turn is .Some(turn) {
+                let update_result = try AgentHooks.prepare_next_turn(turn)
+                match update_result {
+                    .Ok(.Some(update)) => {
+                        let extra = apply_turn_update(mut current_context, mut config, move update)
+                        for message in move extra {
+                            prepared_messages.push(message)
+                        }
+                    },
+                    .Ok(.None) => (),
+                    .Err(error) => fail error,
+                }
+                if pending.is_empty() {
+                    pending = AgentQueues.take_steering()
+                }
+                emit_event(AgentEvent.TurnStart)?
+            }
+
+            for message in move prepared_messages {
+                emit_event(AgentEvent.MessageStart { message: message.clone() })?
+                emit_event(AgentEvent.MessageEnd { message: message.clone() })?
+                current_context.messages.push(message.clone())
+                new_messages.push(message)
+            }
+            for message in move pending {
+                emit_event(AgentEvent.MessageStart { message: message.clone() })?
+                emit_event(AgentEvent.MessageEnd { message: message.clone() })?
+                current_context.messages.push(message.clone())
+                new_messages.push(message)
+            }
+            pending = Vec.new()
+
+            let prepare_ctx = PrepareRequestContext {
+                context: current_context.clone(),
+                model: config.model.clone(),
+                thinking_level: config.thinking_level,
+            }
+            let request_result = try AgentHooks.prepare_request(prepare_ctx)
+            match request_result {
+                .Ok(.Some(update)) => {
+                    let _ = apply_turn_update(mut current_context, mut config, move update)
+                },
+                .Ok(.None) => (),
+                .Err(error) => fail error,
+            }
+
+            let message = stream_assistant_response(current_context, config)?
+            current_context.messages.push(AgentMessage.Assistant(message.clone()))
+            new_messages.push(AgentMessage.Assistant(message.clone()))
+
+            if message.stop_reason == .Error || message.stop_reason == .Aborted {
+                let failed_turn = TurnContext {
+                    message: message.clone(),
+                    tool_results: Vec.new(),
+                    context: current_context.clone(),
+                    new_messages: new_messages.clone(),
+                }
+                let _ = AgentHooks.finish_turn(failed_turn)?
+                emit_event(AgentEvent.TurnEnd {
+                    message: message.clone(),
+                    tool_results: Vec.new(),
+                })?
+                emit_event(AgentEvent.AgentEnd { messages: new_messages.clone() })?
+                return new_messages
+            }
+
+            let calls = collect_tool_calls(message.content)
+            let tool_results: Vec<ToolResultMessage> = Vec.new()
+            has_more_tool_calls = false
+            if !calls.is_empty() {
+                let batch = if message.stop_reason == .Length {
+                    fail_truncated_tool_calls(move calls)?
+                } else {
+                    execute_tool_calls(
+                        current_context,
+                        message,
+                        move calls,
+                        config,
+                    )?
+                }
+                for item in move batch.messages {
+                    let agent_item = AgentMessage.ToolResult(item.clone())
+                    current_context.messages.push(agent_item.clone())
+                    new_messages.push(agent_item)
+                    tool_results.push(item)
+                }
+                has_more_tool_calls = !batch.terminate
+            }
+
+            let turn_ctx = TurnContext {
+                message: message.clone(),
+                tool_results: tool_results.clone(),
+                context: current_context.clone(),
+                new_messages: new_messages.clone(),
+            }
+            let decision_result = try AgentHooks.finish_turn(turn_ctx)
+            let decision = match decision_result {
+                .Ok(value) => value,
+                .Err(error) => fail error,
+            }
+            last_completed_turn = .Some(turn_ctx)
+            emit_event(AgentEvent.TurnEnd {
+                message: message.clone(),
+                tool_results: tool_results.clone(),
+            })?
+
+            if decision is .Some(.End) {
+                emit_event(AgentEvent.AgentEnd { messages: new_messages.clone() })?
+                return new_messages
+            }
+            explicit_continuation = decision is .Some(.Continue)
+            pending = AgentQueues.take_steering()
+            if has_more_tool_calls || !pending.is_empty() {
+                explicit_continuation = false
+            }
+        }
+
+        let follow_ups = AgentQueues.take_follow_up()
+        if !follow_ups.is_empty() {
+            explicit_continuation = false
+            pending = follow_ups
+            continue
+        }
+        if explicit_continuation {
+            explicit_continuation = false
+            continue
+        }
+        done = true
+    }
+
+    emit_event(AgentEvent.AgentEnd { messages: new_messages.clone() })?
+    new_messages
+}

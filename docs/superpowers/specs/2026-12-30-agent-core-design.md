@@ -97,7 +97,7 @@ pub service AgentCancel { fn is_cancelled() -> bool; fn cancel(); fn reset(); }
 - `Content`：`Text / Thinking / ToolCall / Image`
 - `ToolSpec` 含 `execution_mode: Option<ExecutionMode>`、`replay`；`ToolCall` 参数为 JSON 字符串，`PreparedToolCall.args` 为 `std.json.Value`
 - `AgentEvent` 覆盖 10 种生命周期事件，`AssistantDelta` 覆盖 text/thinking/toolcall 的流式更新
-- 历史时间戳用 `std.perf.now_ns() / 1_000_000`，不新增 Clock 依赖
+- 历史时间戳与工具耗时用 `std.sys.Clock.now() / 1_000_000`（测试提供 `std.sys.Clock.Fixed`，主程序默认 `Live`）
 - 错误统一为 `AgentError { message: str }`
 
 ### 循环算法

@@ -19,9 +19,7 @@ priv fn queue_store_new() -> QueueStore {
 priv fn take_queue(mut queue: Vec<AgentMessage>, mode: QueueMode) -> Vec<AgentMessage> {
     let out: Vec<AgentMessage> = Vec.new()
     if mode == .All {
-        let all = queue.clone()
-        queue.clear()
-        return all
+        return std.mem.take(mut queue)
     }
     let .Some(first) = queue.try_remove(0) else { return out }
     out.push(move first)
