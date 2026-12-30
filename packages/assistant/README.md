@@ -1,6 +1,11 @@
 # assistant
 
-Backend assistant integration layer built on `agent_core` and `schema`.
+Backend assistant integration layer built on `agent_core` and `schema`:
+sessions, persistent approvals, skills, tool policy, audit logging, and event
+queue forwarding.
+
+Protocol reference:
+[Agent runtime events and approvals](../../docs/protocols/agent-runtime.md).
 
 ## Effects and layers
 
@@ -69,3 +74,11 @@ blood check
 blood test
 blood lint
 ```
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); see
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for attribution and
+third-party licenses.

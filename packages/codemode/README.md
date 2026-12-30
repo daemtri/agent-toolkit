@@ -3,6 +3,9 @@
 Sandboxed JavaScript execution for model-written code that orchestrates injected
 tools, backed by the pure-Blood engine in `packages/js-engine`.
 
+Protocol reference:
+[Codemode runtime protocol](../../docs/protocols/codemode-runtime-protocol.md).
+
 ## API
 
 - `parse_codemode_source(source) -> CodemodeSource` (fails `CodemodeError`)
@@ -159,7 +162,7 @@ provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
 }
 ```
 
-## Limits / differences from upstream pi-codemode
+## Limits and differences from the pi-codemode reference
 
 - No timers, fetch, process, require, or browser APIs; modules/WebAssembly are
   present in the engine core but not exposed as codemode helpers.
@@ -168,3 +171,11 @@ provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
 - No remote sandbox or OS-process isolation yet; `run_codemode_isolated` runs on
   a `std.tasks.Tasks` task (`PoolTasks` gives a worker thread). Use a separate
   process when hard host-process isolation is required.
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); see
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for attribution and
+third-party licenses.

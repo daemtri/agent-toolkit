@@ -1,11 +1,15 @@
 # ai
 
-Blood-native Phase 1 of `@earendil-works/pi-ai`: unified model/message/tool
-protocol, streaming event construction, provider registry, deterministic Faux
-provider, API-key authentication, and protocol implementations for
-OpenAI-compatible Chat Completions, OpenAI Responses, and Anthropic Messages.
+Blood-native model provider and streaming toolkit inspired by pi-ai: unified
+model/message/tool types, streaming event construction, provider registry,
+deterministic Faux provider, API-key/OAuth authentication, and protocol
+implementations for OpenAI-compatible Chat Completions, OpenAI Responses,
+Anthropic Messages, Google Generative AI, and Azure OpenAI Responses.
 
-## Phase 1 scope
+Protocol reference:
+[AI streaming and provider profile](../../docs/protocols/ai-streaming.md).
+
+## Scope
 
 Included:
 
@@ -53,9 +57,11 @@ Included:
   `Model.stream` maps incremental `AssistantEvent`s from the observing provider
   parser directly to `ModelChunk`s as SSE data arrives; `open`/`next`/`close`
   remain available as a pull/buffered compatibility path
-- Catalog providers include 18 international/domestic providers; Azure, Google,
-  images, classifiers, telemetry, and MCP integration are covered in their
-  respective packages/sections
+- Catalog providers include international and domestic providers (see
+  [AI streaming and provider profile](../../docs/protocols/ai-streaming.md) and
+  `models.blood`); Azure Responses, Google Gemini, image generation,
+  classifiers, and telemetry are included in this package. MCP integration is a
+  separate package (`packages/mcp`).
 
 ## Quick start with Faux layers
 
@@ -118,8 +124,14 @@ Provider protocol is selected by `Model.api`:
 - `OpenAiCompletions` — OpenAI-compatible `/chat/completions` endpoints
   (DeepSeek, OpenRouter, Ollama/vLLM/LM Studio-style endpoints, etc.)
 - `OpenAiResponses` — OpenAI `/responses`
-- `AnthropicMessages` — Anthropic `/v1/messages`
+- `AnthropicMessages` — Anthropic `/messages` (`anthropic-version: 2023-06-01`)
+- `GoogleGenerative` — Gemini `streamGenerateContent?alt=sse`
+- `AzureOpenAiResponses` — Azure `/openai/responses?api-version=2025-04-01-preview`
+  with `api-key` header
 - `Faux` — deterministic provider service
+
+Endpoint/header details and the event/stream contract are documented in
+[AI streaming and provider profile](../../docs/protocols/ai-streaming.md).
 
 All provider functions encode transport/HTTP/protocol failures as an
 `AssistantStream` whose final `AssistantMessage` has `stop_reason == .Error`
@@ -161,3 +173,11 @@ blood check
 blood test
 blood lint
 ```
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); see
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for attribution,
+provider trademark notes, and third-party licenses.

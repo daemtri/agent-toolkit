@@ -45,8 +45,14 @@ blood test
 blood lint
 ```
 
-## License / notices
+## License and attribution
 
-Upstream code is MIT licensed; see `LICENSE`, `THIRD-PARTY.md`, and
-`UNICODE-LICENSE.txt` in this directory. Modifications are limited to the
+The extracted engine retains its upstream [MIT License](LICENSE) (Copyright (c)
+2026 Context.dev and Blood Browser contributors). Additional third-party
+notices are retained in [THIRD-PARTY.md](THIRD-PARTY.md) and
+[UNICODE-LICENSE.txt](UNICODE-LICENSE.txt). Modifications are limited to the
 offline host shim and the minimal encoding/fonts extraction boundaries.
+
+See the root [LICENSE](../../LICENSE) and
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for the project license
+and consolidated attribution.

@@ -5,6 +5,9 @@ Blood-native execution environment abstraction inspired by pi-env: a shareable
 protocol, daemon dispatcher, in-memory transport, and a remote client layer.
 The package is pure (`caps: []`) and has no external dependencies.
 
+Protocol reference:
+[Env wire protocol v1](../../docs/protocols/env-wire-protocol.md).
+
 ## API
 
 ### Types
@@ -105,6 +108,10 @@ provide { ExecutionEnv.Memory(move options) } {
 
 ### Remote layer and protocol
 
+The canonical wire format, operation table, error envelopes, and compatibility
+notes are in
+[Env wire protocol v1](../../docs/protocols/env-wire-protocol.md). Summary:
+
 ```blood
 let server = MemoryEnvOptions.default()
 let remote = RemoteEnvOptions.new("remote-1", "/work/app")
@@ -173,3 +180,12 @@ blood check
 blood test
 blood lint
 ```
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); the wire protocol follows pi-env's
+documented protocol semantics under pi's MIT license. See
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for full attribution and
+third-party licenses.

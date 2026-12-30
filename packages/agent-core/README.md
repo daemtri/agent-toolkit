@@ -1,12 +1,13 @@
 # agent_core
 
-Blood-native implementation of the pi-agent-core runtime: messages, streamed model
-responses, tool execution, lifecycle events, steering/follow-up queues, and a
-stateful `Agent`.
+Blood-native agent runtime inspired by pi's agent-core package: messages,
+streamed model responses, tool execution, lifecycle events, steering/follow-up
+queues, approvals, and a stateful `Agent`.
 
-This is not a line-by-line TypeScript translation. Blood's algebraic effects
-(`service` / `layer` / `needs` / `provide`), typed failures, owned values, and
-structured concurrency define the architecture.
+The architecture uses Blood's algebraic effects (`service` / `layer` / `needs` /
+`provide`), typed failures, owned values, and structured concurrency.
+
+Protocol reference: [Agent runtime events and approvals](../../docs/protocols/agent-runtime.md).
 
 ## Effects
 
@@ -131,7 +132,9 @@ applies state cleanup and tool-result messages in assistant source order. Use
 - Model requests declare tools explicitly in `ModelRequest.tools` rather than
   embedding tool-declaration diffs in system messages; system prompt updates are
   replayed by joining system message contents.
-- No HTTP/SSE provider adapter is bundled.
+- No HTTP/SSE provider adapter is bundled in this package; connect a `Model`
+  layer such as `ai.ModelBridge` (see [`packages/ai`](../ai/README.md)) or a
+  host-provided implementation.
 - Cancellation is cooperative at chunk/tool/turn boundaries; tools that need
   mid-flight cancellation can poll `AgentCancel.is_cancelled(agent_id)`.
 - `Agent` operations are synchronous; external concurrent mutation of one
@@ -147,3 +150,11 @@ blood check
 blood test
 blood lint
 ```
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); see
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for attribution and
+third-party licenses.

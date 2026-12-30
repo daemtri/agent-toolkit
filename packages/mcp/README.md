@@ -2,6 +2,9 @@
 
 MCP (Model Context Protocol) client core with JSON-RPC 2.0 codecs.
 
+Protocol reference:
+[MCP / JSON-RPC client profile](../../docs/protocols/mcp-jsonrpc.md).
+
 ## JSON-RPC 2.0
 
 - `JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`
@@ -36,3 +39,11 @@ blood check
 blood test
 blood lint
 ```
+
+## License and attribution
+
+Part of `agent-toolkit`, licensed under the [MIT License](../../LICENSE). This
+package is an independent Blood implementation inspired by
+[pi](https://github.com/earendil-works/pi); see
+[THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) for attribution and
+third-party licenses.
