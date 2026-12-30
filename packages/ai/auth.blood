@@ -32,6 +32,17 @@ priv fn env_key_name(provider: str) -> str {
         "fireworks" => "FIREWORKS_API_KEY",
         "cerebras" => "CEREBRAS_API_KEY",
         "nvidia" => "NVIDIA_API_KEY",
+        "perplexity" => "PERPLEXITY_API_KEY",
+        "cohere" => "COHERE_API_KEY",
+        "qwen" => "DASHSCOPE_API_KEY",
+        "dashscope" => "DASHSCOPE_API_KEY",
+        "zhipu" => "ZHIPU_API_KEY",
+        "doubao" => "ARK_API_KEY",
+        "volcengine" => "ARK_API_KEY",
+        "siliconflow" => "SILICONFLOW_API_KEY",
+        "hunyuan" => "HUNYUAN_API_KEY",
+        "baidu" => "QIANFAN_API_KEY",
+        "spark" => "SPARK_API_KEY",
         _ => "",
     }
 }

@@ -858,3 +858,65 @@ test "telemetry record and null layers" {
         Telemetry.record(TelemetryEvent.new("ignored"))
     }
 }
+test "builtin catalog includes mainstream international and domestic providers" {
+    let models = builtin_models()
+    let intl: Vec<str> = Vec.new()
+    intl.push("xai")
+    intl.push("groq")
+    intl.push("mistral")
+    intl.push("together")
+    intl.push("fireworks")
+    intl.push("perplexity")
+    let cn: Vec<str> = Vec.new()
+    cn.push("qwen")
+    cn.push("moonshot")
+    cn.push("zhipu")
+    cn.push("minimax")
+    cn.push("doubao")
+    cn.push("siliconflow")
+    for provider in intl {
+        assert models.models_for(provider).len() > 0
+    }
+    for provider in cn {
+        assert models.models_for(provider).len() > 0
+    }
+    match models.get_model("xai", "grok-4") {
+        .Some(model) => {
+            assert model.api == .OpenAiCompletions
+            assert model.base_url == "https://api.x.ai/v1"
+        },
+        .None => fail AiError.new("missing xai model"),
+    }
+    match models.get_model("qwen", "qwen-max") {
+        .Some(model) => {
+            assert model.api == .OpenAiCompletions
+            assert model.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        },
+        .None => fail AiError.new("missing qwen model"),
+    }
+    match models.get_model("moonshot", "kimi-latest") {
+        .Some(model) => assert model.base_url == "https://api.moonshot.cn/v1",
+        .None => fail AiError.new("missing moonshot model"),
+    }
+    match models.get_model("zhipu", "glm-4.5") {
+        .Some(model) => assert model.base_url == "https://open.bigmodel.cn/api/paas/v4",
+        .None => fail AiError.new("missing zhipu model"),
+    }
+    match models.get_model("doubao", "doubao-seed-1-6-250615") {
+        .Some(model) => assert model.base_url == "https://ark.cn-beijing.volces.com/api/v3",
+        .None => fail AiError.new("missing doubao model"),
+    }
+}
+
+test "auth env resolves domestic provider keys" {
+    provide { std.sys.Env.Test, Auth.Env } {
+        std.sys.Env.Test.set("DASHSCOPE_API_KEY", "sk-qwen")
+        std.sys.Env.Test.set("ZHIPU_API_KEY", "sk-zhipu")
+        std.sys.Env.Test.set("ARK_API_KEY", "sk-doubao")
+        std.sys.Env.Test.set("SILICONFLOW_API_KEY", "sk-sf")
+        assert (Auth.api_key("qwen") ?? "") == "sk-qwen"
+        assert (Auth.api_key("zhipu") ?? "") == "sk-zhipu"
+        assert (Auth.api_key("doubao") ?? "") == "sk-doubao"
+        assert (Auth.api_key("siliconflow") ?? "") == "sk-sf"
+    }
+}

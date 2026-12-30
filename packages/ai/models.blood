@@ -158,6 +158,111 @@ pub fn openrouter_provider() -> Provider {
     Provider.new("openrouter", move models)
 }
 
+priv fn compat_model(
+    provider: str,
+    id: str,
+    base_url: str,
+    context_window: u64,
+    max_tokens: u64,
+    input_cost: f64,
+    output_cost: f64,
+    cache_read_cost: f64,
+    reasoning: bool,
+) -> Model {
+    catalog_model(provider, id, .OpenAiCompletions, base_url, context_window, max_tokens, input_cost, output_cost, cache_read_cost, 0.0, reasoning)
+}
+
+pub fn xai_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("xai", "grok-4", "https://api.x.ai/v1", 256_000, 16_384, 3.0, 15.0, 0.75, true))
+    models.push(compat_model("xai", "grok-3-mini", "https://api.x.ai/v1", 131_072, 16_384, 0.30, 0.50, 0.075, true))
+    Provider.new("xai", move models)
+}
+
+pub fn groq_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1", 131_072, 32_768, 0.59, 0.79, 0.0, false))
+    models.push(compat_model("groq", "llama-3.1-8b-instant", "https://api.groq.com/openai/v1", 131_072, 8192, 0.05, 0.08, 0.0, false))
+    Provider.new("groq", move models)
+}
+
+pub fn mistral_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("mistral", "mistral-large-latest", "https://api.mistral.ai/v1", 131_072, 32_768, 2.0, 6.0, 0.0, false))
+    models.push(compat_model("mistral", "mistral-small-latest", "https://api.mistral.ai/v1", 131_072, 32_768, 0.20, 0.60, 0.0, false))
+    models.push(compat_model("mistral", "codestral-latest", "https://api.mistral.ai/v1", 262_144, 32_768, 0.30, 0.90, 0.0, false))
+    Provider.new("mistral", move models)
+}
+
+pub fn together_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "https://api.together.xyz/v1", 131_072, 8192, 0.88, 0.88, 0.0, false))
+    models.push(compat_model("together", "Qwen/Qwen2.5-72B-Instruct-Turbo", "https://api.together.xyz/v1", 32_768, 8192, 1.20, 1.20, 0.0, false))
+    models.push(compat_model("together", "deepseek-ai/DeepSeek-R1", "https://api.together.xyz/v1", 131_072, 16_384, 3.0, 7.0, 0.0, true))
+    Provider.new("together", move models)
+}
+
+pub fn fireworks_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct", "https://api.fireworks.ai/inference/v1", 131_072, 16_384, 0.90, 0.90, 0.0, false))
+    models.push(compat_model("fireworks", "accounts/fireworks/models/qwen3-235b-a22b", "https://api.fireworks.ai/inference/v1", 131_072, 16_384, 0.22, 0.88, 0.0, true))
+    Provider.new("fireworks", move models)
+}
+
+pub fn perplexity_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("perplexity", "sonar", "https://api.perplexity.ai", 128_000, 8192, 1.0, 1.0, 0.0, false))
+    models.push(compat_model("perplexity", "sonar-pro", "https://api.perplexity.ai", 200_000, 8192, 3.0, 15.0, 0.0, false))
+    Provider.new("perplexity", move models)
+}
+
+pub fn qwen_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("qwen", "qwen-max", "https://dashscope.aliyuncs.com/compatible-mode/v1", 131_072, 8192, 1.6, 6.4, 0.0, false))
+    models.push(compat_model("qwen", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", 131_072, 8192, 0.4, 1.2, 0.0, false))
+    models.push(compat_model("qwen", "qwen-turbo", "https://dashscope.aliyuncs.com/compatible-mode/v1", 1_000_000, 8192, 0.05, 0.2, 0.0, false))
+    models.push(compat_model("qwen", "qwen3-235b-a22b", "https://dashscope.aliyuncs.com/compatible-mode/v1", 131_072, 16_384, 0.7, 2.8, 0.0, true))
+    Provider.new("qwen", move models)
+}
+
+pub fn moonshot_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("moonshot", "kimi-latest", "https://api.moonshot.cn/v1", 131_072, 8192, 0.5, 1.5, 0.0, false))
+    models.push(compat_model("moonshot", "moonshot-v1-32k", "https://api.moonshot.cn/v1", 32_768, 8192, 0.5, 1.5, 0.0, false))
+    models.push(compat_model("moonshot", "moonshot-v1-128k", "https://api.moonshot.cn/v1", 131_072, 8192, 1.0, 3.0, 0.0, false))
+    Provider.new("moonshot", move models)
+}
+
+pub fn zhipu_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("zhipu", "glm-4.5", "https://open.bigmodel.cn/api/paas/v4", 131_072, 16_384, 0.6, 2.2, 0.0, true))
+    models.push(compat_model("zhipu", "glm-4.5-air", "https://open.bigmodel.cn/api/paas/v4", 131_072, 16_384, 0.2, 1.1, 0.0, true))
+    models.push(compat_model("zhipu", "glm-4-plus", "https://open.bigmodel.cn/api/paas/v4", 128_000, 8192, 0.5, 2.0, 0.0, false))
+    Provider.new("zhipu", move models)
+}
+
+pub fn minimax_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("minimax", "MiniMax-M2", "https://api.minimaxi.chat/v1", 204_800, 16_384, 0.3, 1.2, 0.0, true))
+    models.push(compat_model("minimax", "MiniMax-Text-01", "https://api.minimaxi.chat/v1", 1_000_000, 8192, 0.2, 1.1, 0.0, true))
+    Provider.new("minimax", move models)
+}
+
+pub fn doubao_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("doubao", "doubao-seed-1-6-250615", "https://ark.cn-beijing.volces.com/api/v3", 256_000, 16_384, 0.2, 2.0, 0.0, true))
+    models.push(compat_model("doubao", "doubao-1-5-pro-32k-250115", "https://ark.cn-beijing.volces.com/api/v3", 32_768, 8192, 0.1, 0.2, 0.0, false))
+    Provider.new("doubao", move models)
+}
+
+pub fn siliconflow_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(compat_model("siliconflow", "deepseek-ai/DeepSeek-V3", "https://api.siliconflow.cn/v1", 131_072, 8192, 0.27, 1.1, 0.0, false))
+    models.push(compat_model("siliconflow", "Qwen/Qwen2.5-72B-Instruct", "https://api.siliconflow.cn/v1", 32_768, 8192, 0.6, 0.6, 0.0, false))
+    models.push(compat_model("siliconflow", "THUDM/glm-4-9b-chat", "https://api.siliconflow.cn/v1", 131_072, 8192, 0.1, 0.1, 0.0, false))
+    Provider.new("siliconflow", move models)
+}
+
 pub fn google_provider() -> Provider {
     let models: Vec<Model> = Vec.new()
     models.push(catalog_model("google", "gemini-2.5-flash", .GoogleGenerative, "https://generativelanguage.googleapis.com/v1beta", 1_000_000, 65_536, 0.30, 2.50, 0.075, 0.0, true))
@@ -190,6 +295,18 @@ pub fn builtin_models() -> Models {
     models.add_provider(deepseek_provider())
     models.add_provider(openrouter_provider())
     models.add_provider(google_provider())
+    models.add_provider(xai_provider())
+    models.add_provider(groq_provider())
+    models.add_provider(mistral_provider())
+    models.add_provider(together_provider())
+    models.add_provider(fireworks_provider())
+    models.add_provider(perplexity_provider())
+    models.add_provider(qwen_provider())
+    models.add_provider(moonshot_provider())
+    models.add_provider(zhipu_provider())
+    models.add_provider(minimax_provider())
+    models.add_provider(doubao_provider())
+    models.add_provider(siliconflow_provider())
     models.add_provider(faux_provider())
     models
 }

@@ -39,8 +39,13 @@ Included:
   - `anthropic-messages`
   - `google-generative` (Gemini `streamGenerateContent`)
   - `azure-openai-responses` (`api-key` + `/openai/responses`)
-- `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `google`,
-  `faux` provider catalogs and `stream_simple` / `complete_simple`
+- `Models` registry with built-in provider catalogs and `stream_simple` / `complete_simple`:
+  - International: `openai`, `anthropic`, `google`, `openrouter`, `xai`, `groq`,
+    `mistral`, `together`, `fireworks`, `perplexity`
+  - Domestic: `deepseek`, `qwen` (DashScope), `moonshot` (Kimi), `zhipu` (GLM),
+    `minimax`, `doubao` (Volcengine Ark), `siliconflow`
+  - Test: `faux`
+  - Azure OpenAI Responses via `Api.AzureOpenAiResponses` + custom base URL
 - `openai_compatible_provider(name, base_url, model_ids)` helper for
   Ollama/vLLM/LM Studio/proxy endpoints
 - `agent_core` adapter layer `ai.ModelBridge` implementing
