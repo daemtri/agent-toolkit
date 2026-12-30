@@ -288,3 +288,193 @@ test "continue from assistant tail falls back to follow up queue" {
         assert ModelProbe.open_count() == 2
     }
 }
+
+layer AtFailFinishHooks: AgentHooks {
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> fails { AgentError } {
+        fail AgentError.new("finish failed")
+    }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
+}
+
+test "agents isolate queues cancel and event routing" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("a", model.clone()))
+    scripts.push(ModelScript.text("b", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Memory,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let agent_a = Agent.new(AgentConfig.new(model.clone()))
+        let agent_b = Agent.new(AgentConfig.new(model.clone()))
+        let id_a = Agent.id(agent_a)
+        let id_b = Agent.id(agent_b)
+        assert id_a != id_b
+        Agent.steer(agent_a, at_user("for a"))
+        assert Agent.has_queued_messages(agent_a)
+        assert Agent.has_queued_messages(agent_b) == false
+        Agent.abort(agent_a)
+        assert AgentCancel.is_cancelled(id_a)
+        assert AgentCancel.is_cancelled(id_b) == false
+        AgentCancel.reset(id_a)
+        Agent.prompt_text(mut agent_a, "hi a")?
+        Agent.prompt_text(mut agent_b, "hi b")?
+        assert at_last_text(agent_a) == "a"
+        assert at_last_text(agent_b) == "b"
+        let records = EventLog.records()
+        assert records.len() > 0
+        let events_a = EventLog.events_for(id_a)
+        let events_b = EventLog.events_for(id_b)
+        assert events_a.len() > 0
+        assert events_b.len() > 0
+        assert events_a.len() + events_b.len() == records.len()
+        for record in records {
+            assert record.agent_id == id_a || record.agent_id == id_b
+        }
+    }
+}
+
+test "agents keep independent tool loadouts and model options" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("a", model.clone()))
+    scripts.push(ModelScript.text("b", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    specs.push(ToolSpec.new("echo", "Echo", "Echo text"))
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config_a = AgentConfig.new(model.clone())
+        let selected: Vec<ToolSpec> = Vec.new()
+        selected.push(ToolSpec.new("echo", "Echo", "Echo text"))
+        config_a.tools = .Some(selected)
+        config_a.model_options.temperature = .Some(0.25)
+        config_a.model_options.max_tokens = .Some(321)
+        let config_b = AgentConfig.new(model.clone())
+        config_b.tools = .Some(Vec.new())
+        let agent_a = Agent.new(move config_a)
+        let agent_b = Agent.new(move config_b)
+        Agent.prompt_text(mut agent_a, "a")?
+        Agent.prompt_text(mut agent_b, "b")?
+        let requests = ModelProbe.requests()
+        assert requests.len() == 2
+        assert requests[0].tools.len() == 1
+        assert requests[1].tools.len() == 0
+        assert requests[0].options.temperature is .Some(_)
+        match requests[0].options.temperature {
+            .Some(value) => assert value == 0.25,
+            .None => fail AgentError.new("missing temperature"),
+        }
+        assert requests[0].options.max_tokens is .Some(_)
+    }
+}
+
+test "system prompt replays on reset and model options pass through" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("ok", model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let config = AgentConfig.new(model.clone())
+        config.system_prompt = .Some("base")
+        let agent = Agent.new(move config)
+        Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.system_prompt == "base"
+        let patches: Vec<AgentMessage> = Vec.new()
+        patches.push(AgentMessage.System(SystemMessage { content: "extra", timestamp_ms: 9 }))
+        Agent.prompt(mut agent, move patches)?
+        assert agent.state.system_prompt == "base\nextra"
+        Agent.reset(mut agent)?
+        assert agent.state.messages.len() == 1
+        assert at_system_text(agent.state.messages[0].clone()) == "base\nextra"
+    }
+}
+
+test "agent state keeps completed history when hook fails mid-run" {
+    let model = at_model()
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.text("first", model.clone()))
+    let specs: Vec<ToolSpec> = Vec.new()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AtFailFinishHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let agent = Agent.new(AgentConfig.new(model.clone()))
+        Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.messages.len() == 3
+        assert agent.state.error_message is .Some(_)
+        assert agent.state.is_streaming == false
+        assert agent.state.streaming_message is .None
+        assert agent.state.pending_tool_calls.len() == 0
+        assert at_last_text(agent) == ""
+    }
+}

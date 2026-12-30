@@ -29,11 +29,13 @@ priv fn t_request(move model: ModelSpec, move text: str) -> ModelRequest {
     content.push(Content.Text { text })
     messages.push(LlmMessage.User(UserMessage { content, timestamp_ms: 1 }))
     ModelRequest {
+        agent_id: 0,
         model,
         messages,
         tools: Vec.new(),
         thinking_level: .Off,
         session_id: .None,
+        options: ModelOptions.default(),
     }
 }
 
@@ -62,8 +64,8 @@ test "default context policy filters custom messages" {
 
 test "record events and clear" {
     provide { AgentEvents.Record } {
-        AgentEvents.emit(AgentEvent.AgentStart)?
-        AgentEvents.emit(AgentEvent.TurnStart)?
+        AgentEvents.emit(0, AgentEvent.AgentStart)?
+        AgentEvents.emit(0, AgentEvent.TurnStart)?
         assert EventLog.len() == 2
         assert EventLog.events().len() == 2
         EventLog.clear()
@@ -75,56 +77,56 @@ test "default hooks and cancel are no-ops" {
     provide { AgentHooks.Default, AgentCancel.Default } {
         let call = t_tool_call("c1", "echo", "{}")
         assert AgentHooks.missing_tool_error(call) is .None
-        assert (AgentCancel.is_cancelled() == false)
-        AgentCancel.cancel()
-        assert (AgentCancel.is_cancelled() == false)
-        AgentCancel.reset()
+        assert (AgentCancel.is_cancelled(0) == false)
+        AgentCancel.cancel(0)
+        assert (AgentCancel.is_cancelled(0) == false)
+        AgentCancel.reset(0)
     }
 }
 
 test "memory cancel toggles state" {
     provide { AgentCancel.Memory } {
-        assert (AgentCancel.is_cancelled() == false)
-        AgentCancel.cancel()
-        assert AgentCancel.is_cancelled()
-        AgentCancel.reset()
-        assert (AgentCancel.is_cancelled() == false)
+        assert (AgentCancel.is_cancelled(0) == false)
+        AgentCancel.cancel(0)
+        assert AgentCancel.is_cancelled(0)
+        AgentCancel.reset(0)
+        assert (AgentCancel.is_cancelled(0) == false)
     }
 }
 
 test "memory queue one-at-a-time preserves order" {
     provide { AgentQueues.Memory } {
-        AgentQueues.enqueue_steering(t_user("one"))
-        AgentQueues.enqueue_steering(t_user("two"))
-        assert AgentQueues.has_any()
-        assert AgentQueues.steering_mode() == .OneAtATime
-        let peeked = AgentQueues.peek_steering()
+        AgentQueues.enqueue_steering(0, t_user("one"))
+        AgentQueues.enqueue_steering(0, t_user("two"))
+        assert AgentQueues.has_any(0)
+        assert AgentQueues.steering_mode(0) == .OneAtATime
+        let peeked = AgentQueues.peek_steering(0)
         assert peeked.len() == 1
-        let first = AgentQueues.take_steering()
+        let first = AgentQueues.take_steering(0)
         assert first.len() == 1
         assert first[0].timestamp_ms() == 1
-        let second = AgentQueues.take_steering()
+        let second = AgentQueues.take_steering(0)
         assert second.len() == 1
-        assert AgentQueues.take_steering().len() == 0
-        AgentQueues.clear_steering()
-        assert AgentQueues.has_any() == false
+        assert AgentQueues.take_steering(0).len() == 0
+        AgentQueues.clear_steering(0)
+        assert AgentQueues.has_any(0) == false
     }
 }
 
 test "memory queue all mode drains everything" {
     provide { AgentQueues.Memory } {
-        AgentQueues.set_steering_mode(.All)
-        assert AgentQueues.steering_mode() == .All
-        AgentQueues.enqueue_steering(t_user("a"))
-        AgentQueues.enqueue_steering(t_user("b"))
-        assert AgentQueues.peek_steering().len() == 2
-        let drained = AgentQueues.take_steering()
+        AgentQueues.set_steering_mode(0, .All)
+        assert AgentQueues.steering_mode(0) == .All
+        AgentQueues.enqueue_steering(0, t_user("a"))
+        AgentQueues.enqueue_steering(0, t_user("b"))
+        assert AgentQueues.peek_steering(0).len() == 2
+        let drained = AgentQueues.take_steering(0)
         assert drained.len() == 2
-        assert AgentQueues.take_steering().len() == 0
-        AgentQueues.enqueue_follow_up(t_user("f"))
-        assert AgentQueues.has_any()
-        AgentQueues.clear_follow_up()
-        assert AgentQueues.has_any() == false
+        assert AgentQueues.take_steering(0).len() == 0
+        AgentQueues.enqueue_follow_up(0, t_user("f"))
+        assert AgentQueues.has_any(0)
+        AgentQueues.clear_follow_up(0)
+        assert AgentQueues.has_any(0) == false
     }
 }
 
@@ -134,13 +136,13 @@ test "scripted queues return scripted batches" {
     batch.push(t_user("injected"))
     steering.push(batch)
     let follows: Vec<Vec<AgentMessage>> = Vec.new()
-    provide { AgentQueues.Scripted(move steering, move follows) } {
-        assert AgentQueues.peek_steering().len() == 1
-        let got = AgentQueues.take_steering()
+    provide { AgentQueues.Scripted(0, move steering, move follows) } {
+        assert AgentQueues.peek_steering(0).len() == 1
+        let got = AgentQueues.take_steering(0)
         assert got.len() == 1
-        assert AgentQueues.take_steering().len() == 0
-        AgentQueues.enqueue_steering(t_user("ignored"))
-        assert AgentQueues.has_any() == false
+        assert AgentQueues.take_steering(0).len() == 0
+        AgentQueues.enqueue_steering(0, t_user("ignored"))
+        assert AgentQueues.has_any(0) == false
     }
 }
 
@@ -186,7 +188,7 @@ test "scripted tools prepare and execute by call id" {
         let call = t_tool_call("c1", "echo", "{\"text\":\"hi\"}")
         let prepared = ToolRuntime.prepare(call.clone())?
         assert prepared.label == "Echo"
-        let result = ToolRuntime.execute(call, prepared.args)?
+        let result = ToolRuntime.execute(0, call, prepared.args)?
         assert result.content.len() == 1
         assert result.is_error == false
         assert ToolProbe.calls().len() == 1
@@ -205,7 +207,7 @@ test "scripted tools reject unknown tool bad json and scripted failure" {
         assert malformed == false
         let call = t_tool_call("bad", "echo", "{}")
         let prepared = ToolRuntime.prepare(call.clone())?
-        let failed = try { let _ = ToolRuntime.execute(call, prepared.args)?; true } catch { AgentError { message } => message == "boom" }
+        let failed = try { let _ = ToolRuntime.execute(0, call, prepared.args)?; true } catch { AgentError { message } => message == "boom" }
         assert failed
     }
 }

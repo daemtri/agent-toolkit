@@ -250,45 +250,144 @@ priv fn lt_tool_scripts() -> Vec<ToolScript> {
 }
 
 layer LtBlockHooks: AgentHooks {
-    fn before_tool_call(ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> {
-        if ctx.tool_call.name == "echo" {
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> {
+        if tool_call.name == "echo" {
             return .Some(BeforeToolCallDecision.block("blocked", false))
         }
         Option.None
     }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
 }
 
 layer LtAfterHooks: AgentHooks {
-    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> {
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> {
         .Some(AfterToolCallOverride.result_only(ToolResult.text("overridden")))
     }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
 }
 
 layer LtFinishEndHooks: AgentHooks {
-    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .Some(.End) }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .Some(.End) }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
 }
 
 layer LtFinishContinueHooks: AgentHooks {
     let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
-    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> {
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> {
         std.sync.Mutex.with<u64, Option<TurnDecision>>(calls, |mut n: u64| -> Option<TurnDecision> {
             if n == 0 {
                 n = 1
@@ -298,8 +397,17 @@ layer LtFinishContinueHooks: AgentHooks {
             }
         })
     }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
 }
 
 priv fn lt_injected_update() -> TurnUpdate {
@@ -322,22 +430,71 @@ priv fn lt_injected_update() -> TurnUpdate {
 }
 
 layer LtPrepareNextHooks: AgentHooks {
-    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> {
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> {
         .Some(lt_injected_update())
     }
 }
 
 layer LtPrepareRequestHooks: AgentHooks {
-    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
-    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> { .None }
     fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
-    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
-    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> {
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> {
         let messages: Vec<AgentMessage> = Vec.new()
         messages.push(AgentMessage.System(SystemMessage { content: "prepared", timestamp_ms: 8 }))
         let next_model = ModelSpec {
@@ -355,9 +512,13 @@ layer LtPrepareRequestHooks: AgentHooks {
             thinking_level: .None,
         })
     }
-    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
 }
-
 test "sequential tool call emits start end result and continues" {
     let model = lt_model()
     let calls: Vec<ToolCall> = Vec.new()
@@ -820,7 +981,7 @@ test "steering message queued after turn is injected before next model call" {
         AgentEvents.Record,
         ContextPolicy.Default,
         AgentHooks.Default,
-        AgentQueues.Scripted(move steering, move follows),
+        AgentQueues.Scripted(0, move steering, move follows),
         AgentCancel.Default,
         std.sys.Clock.Fixed,
         std.tasks.Tasks.Deterministic,
@@ -856,7 +1017,7 @@ test "follow up message queued after agent would stop starts another turn" {
         AgentEvents.Record,
         ContextPolicy.Default,
         AgentHooks.Default,
-        AgentQueues.Scripted(move steering, move follows),
+        AgentQueues.Scripted(0, move steering, move follows),
         AgentCancel.Default,
         std.sys.Clock.Fixed,
         std.tasks.Tasks.Deterministic,
@@ -887,7 +1048,7 @@ test "pre-cancelled run ends with aborted assistant message" {
         std.sys.Clock.Fixed,
         std.tasks.Tasks.Deterministic,
     } {
-        AgentCancel.cancel()
+        AgentCancel.cancel(0)
         let prompts: Vec<AgentMessage> = Vec.new()
         prompts.push(lt_user("hi"))
         let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), AgentLoopConfig.new(model.clone()))?
@@ -899,5 +1060,162 @@ test "pre-cancelled run ends with aborted assistant message" {
             },
             _ => fail AgentError.new("expected assistant message"),
         }
+    }
+}
+priv fn lt_contents(move text: str) -> Vec<Content> {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    content
+}
+
+layer LtPartialHooks: AgentHooks {
+    fn before_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _context: AgentContext,
+    ) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(
+        _assistant_message: AssistantMessage,
+        _tool_call: ToolCall,
+        _args: std.json.Value,
+        _result: ToolResult,
+        _is_error: bool,
+        _duration_ms: Option<u64>,
+        _context: AgentContext,
+    ) -> Option<AfterToolCallOverride> {
+        .Some(AfterToolCallOverride {
+            content: .Some(lt_contents("partial")),
+            details: .None,
+            structured_content: .None,
+            usage: .None,
+            is_error: .None,
+            terminate: .None,
+        })
+    }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnDecision> { .None }
+    fn prepare_request(
+        _context: AgentContext,
+        _model: ModelSpec,
+        _thinking_level: ThinkingLevel,
+    ) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(
+        _message: AssistantMessage,
+        _tool_results: Vec<ToolResultMessage>,
+        _context: AgentContext,
+        _new_messages: Vec<AgentMessage>,
+    ) -> Option<TurnUpdate> { .None }
+}
+
+priv fn lt_last_tool_end_result() -> ToolResult needs { EventLog } {
+    for event in EventLog.events() {
+        match event {
+            .ToolExecutionEnd { result, .. } => return result.clone(),
+            _ => (),
+        }
+    }
+    ToolResult.empty()
+}
+
+test "after tool hook merges partial fields and drops structured content on content replacement" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let specs = lt_specs()
+    let tool_scripts: Vec<ToolScript> = Vec.new()
+    let original = ToolResult.text("orig")
+    original.details = .Str { value: "orig-detail" }
+    original.structured_content = .Some(.Str { value: "orig-structured" })
+    tool_scripts.push(ToolScript.ok("c1", original))
+    let config = AgentLoopConfig.new(model.clone())
+    config.tool_execution = .Sequential
+
+    provide {
+        Model.Scripted(move scripts),
+        ToolRuntime.Scripted(move specs, move tool_scripts),
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        LtPartialHooks,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert lt_tool_result_text(result[2].clone()) == "partial"
+        let finalized = lt_last_tool_end_result()
+        assert finalized.structured_content is .None
+        match finalized.details {
+            .Str { value } => assert value == "orig-detail",
+            _ => fail AgentError.new("details should be retained"),
+        }
+    }
+}
+
+layer LtProgressTools: ToolRuntime needs { AgentEvents } {
+    fn specs() -> Vec<ToolSpec> { lt_specs() }
+
+    fn prepare(call: ToolCall) -> PreparedToolCall fails { AgentError } {
+        PreparedToolCall { call: call.clone(), args: .Null, label: "Echo" }
+    }
+
+    fn execute(agent_id: u64, call: ToolCall, _args: std.json.Value) -> ToolResult fails { AgentError } {
+        let partial = ToolResult.text("working")
+        AgentEvents.emit(agent_id, AgentEvent.ToolExecutionUpdate {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            partial_result: partial,
+        })?
+        ToolResult.text("done")
+    }
+}
+
+priv fn lt_has_tool_update() -> bool needs { EventLog } {
+    for event in EventLog.events() {
+        match event {
+            .ToolExecutionUpdate { .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+test "tool layer can emit progress updates with agent id" {
+    let model = lt_model()
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(lt_call("c1", "echo", "{}"))
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(ModelScript.text("done", model.clone()))
+    let config = AgentLoopConfig.new(model.clone())
+    config.tool_execution = .Sequential
+
+    provide {
+        Model.Scripted(move scripts),
+        LtProgressTools,
+        AgentEvents.Record,
+        ContextPolicy.Default,
+        AgentHooks.Default,
+        AgentQueues.Memory,
+        AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let prompts: Vec<AgentMessage> = Vec.new()
+        prompts.push(lt_user("hi"))
+        let result = run_agent_loop(move prompts, AgentContext.new(Vec.new()), move config)?
+        assert lt_tool_result_text(result[2].clone()) == "done"
+        assert lt_has_tool_update()
     }
 }

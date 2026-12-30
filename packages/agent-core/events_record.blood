@@ -1,27 +1,53 @@
 namespace agent_core
 
-/// In-memory event collector for tests and simple embedders.
-/// Provide it and inspect events via `EventLog` inside the same scope.
-pub layer AgentEvents.Record: AgentEvents, EventLog {
-    let state: std.sync.Mutex<Vec<AgentEvent>> = std.sync.Mutex.new(Vec.new())
+priv fn event_record_new(agent_id: u64, move event: AgentEvent) -> AgentEventRecord {
+    AgentEventRecord { agent_id, event }
+}
 
-    fn emit(event: AgentEvent) fails { AgentError } {
-        std.sync.Mutex.with<Vec<AgentEvent>, ()>(state, |mut events: Vec<AgentEvent>| {
-            events.push(event.clone())
+/// In-memory event collector for tests and simple embedders.
+/// Records carry `agent_id`; `events()` keeps the flat event view.
+pub layer AgentEvents.Record: AgentEvents, EventLog {
+    let state: std.sync.Mutex<Vec<AgentEventRecord>> = std.sync.Mutex.new(Vec.new())
+
+    fn emit(agent_id: u64, event: AgentEvent) fails { AgentError } {
+        std.sync.Mutex.with<Vec<AgentEventRecord>, ()>(state, |mut records: Vec<AgentEventRecord>| {
+            records.push(event_record_new(agent_id, event.clone()))
+        })
+    }
+
+    fn records() -> Vec<AgentEventRecord> {
+        std.sync.Mutex.with<Vec<AgentEventRecord>, Vec<AgentEventRecord>>(state, |mut records: Vec<AgentEventRecord>| -> Vec<AgentEventRecord> {
+            records.clone()
         })
     }
 
     fn events() -> Vec<AgentEvent> {
-        std.sync.Mutex.with<Vec<AgentEvent>, Vec<AgentEvent>>(state, |mut events: Vec<AgentEvent>| -> Vec<AgentEvent> {
-            events.clone()
+        std.sync.Mutex.with<Vec<AgentEventRecord>, Vec<AgentEvent>>(state, |mut records: Vec<AgentEventRecord>| -> Vec<AgentEvent> {
+            let out: Vec<AgentEvent> = Vec.new()
+            for record in records {
+                out.push(record.event.clone())
+            }
+            out
+        })
+    }
+
+    fn events_for(agent_id: u64) -> Vec<AgentEvent> {
+        std.sync.Mutex.with<Vec<AgentEventRecord>, Vec<AgentEvent>>(state, |mut records: Vec<AgentEventRecord>| -> Vec<AgentEvent> {
+            let out: Vec<AgentEvent> = Vec.new()
+            for record in records {
+                if record.agent_id == agent_id {
+                    out.push(record.event.clone())
+                }
+            }
+            out
         })
     }
 
     fn len() -> u64 {
-        std.sync.Mutex.with<Vec<AgentEvent>, u64>(state, |mut events: Vec<AgentEvent>| -> u64 { events.len() })
+        std.sync.Mutex.with<Vec<AgentEventRecord>, u64>(state, |mut records: Vec<AgentEventRecord>| -> u64 { records.len() })
     }
 
     fn clear() {
-        std.sync.Mutex.with<Vec<AgentEvent>, ()>(state, |mut events: Vec<AgentEvent>| { events.clear() })
+        std.sync.Mutex.with<Vec<AgentEventRecord>, ()>(state, |mut records: Vec<AgentEventRecord>| { records.clear() })
     }
 }

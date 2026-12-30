@@ -103,6 +103,31 @@ pub fn ModelSpec.new(move id: str, move provider: str) -> ModelSpec {
     }
 }
 
+/// Provider-facing options forwarded through `ModelRequest`.
+pub struct ModelOptions {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub cache_retention: Option<str>,
+    pub transport: str,
+    pub headers: Vec<(str, str)>,
+    pub metadata_json: str,
+    pub thinking_budget: Option<u64>,
+    pub max_retry_delay_ms: Option<u64>,
+}
+
+pub fn ModelOptions.default() -> ModelOptions {
+    ModelOptions {
+        temperature: .None,
+        max_tokens: .None,
+        cache_retention: .None,
+        transport: "auto",
+        headers: Vec.new(),
+        metadata_json: "",
+        thinking_budget: .None,
+        max_retry_delay_ms: .None,
+    }
+}
+
 @derive(Show)
 pub struct ToolCall {
     pub id: str,
@@ -157,7 +182,7 @@ pub fn ToolResult.text(move text: str) -> ToolResult {
 }
 
 pub fn ToolResult.error(move message: str) -> ToolResult {
-    let result = ToolResult.text(message)
+    let result = ToolResult.text(move message)
     result.is_error = true
     result
 }
@@ -247,6 +272,7 @@ pub struct ToolSpec {
     pub label: str,
     pub description: str,
     pub parameters_json: str,
+    pub output_schema: Option<str>,
     pub execution_mode: Option<ExecutionMode>,
     pub replay: ReplayPolicy,
 }
@@ -257,6 +283,7 @@ pub fn ToolSpec.new(move name: str, move label: str, move description: str) -> T
         label,
         description,
         parameters_json: "{\"type\":\"object\"}",
+        output_schema: .None,
         execution_mode: .None,
         replay: ReplayPolicy.Never,
     }
@@ -276,11 +303,13 @@ pub struct ToolOutcome {
 }
 
 pub struct ModelRequest {
+    pub agent_id: u64,
     pub model: ModelSpec,
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolSpec>,
     pub thinking_level: ThinkingLevel,
     pub session_id: Option<str>,
+    pub options: ModelOptions,
 }
 
 @derive(Copy, Eq, Show)
@@ -290,8 +319,12 @@ pub struct ModelTurn {
 
 @derive(Show)
 pub enum AssistantDelta {
+    TextStart { index: u64 },
     Text { index: u64, delta: str },
+    TextEnd { index: u64 },
+    ThinkingStart { index: u64 },
     Thinking { index: u64, delta: str },
+    ThinkingEnd { index: u64 },
     ToolCallStart { index: u64, id: str, name: str },
     ToolCallDelta { index: u64, delta: str },
     ToolCallEnd { index: u64, tool_call: ToolCall },
@@ -322,29 +355,50 @@ pub enum AgentEvent {
     },
 }
 
+/// Event log entry tagged with the agent that emitted it.
+pub struct AgentEventRecord {
+    pub agent_id: u64,
+    pub event: AgentEvent,
+}
+
 pub struct AgentContext {
+    pub agent_id: u64,
     pub messages: Vec<AgentMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub tools_explicit: bool,
 }
 
 pub fn AgentContext.new(move messages: Vec<AgentMessage>) -> AgentContext {
-    AgentContext { messages }
+    AgentContext { agent_id: 0, messages, tools: Vec.new(), tools_explicit: false }
+}
+
+pub fn AgentContext.for_agent(
+    agent_id: u64,
+    move messages: Vec<AgentMessage>,
+    move tools: Vec<ToolSpec>,
+) -> AgentContext {
+    AgentContext { agent_id, messages, tools, tools_explicit: true }
 }
 
 pub struct AgentLoopConfig {
+    pub agent_id: u64,
     pub model: ModelSpec,
     pub thinking_level: ThinkingLevel,
     pub session_id: Option<str>,
     pub tool_execution: ExecutionMode,
     pub skip_initial_steering: bool,
+    pub model_options: ModelOptions,
 }
 
 pub fn AgentLoopConfig.new(move model: ModelSpec) -> AgentLoopConfig {
     AgentLoopConfig {
+        agent_id: 0,
         model,
         thinking_level: .Off,
         session_id: .None,
         tool_execution: .Parallel,
         skip_initial_steering: false,
+        model_options: ModelOptions.default(),
     }
 }
 
@@ -364,19 +418,6 @@ pub fn TurnUpdate.empty() -> TurnUpdate {
     }
 }
 
-pub struct PrepareRequestContext {
-    pub context: AgentContext,
-    pub model: ModelSpec,
-    pub thinking_level: ThinkingLevel,
-}
-
-pub struct BeforeToolCallContext {
-    pub assistant_message: AssistantMessage,
-    pub tool_call: ToolCall,
-    pub args: std.json.Value,
-    pub context: AgentContext,
-}
-
 @derive(Show)
 pub struct BeforeToolCallDecision {
     pub block: bool,
@@ -392,30 +433,40 @@ pub fn BeforeToolCallDecision.block(move reason: str, terminate: bool) -> Before
     BeforeToolCallDecision { block: true, reason: .Some(reason), terminate }
 }
 
-pub struct AfterToolCallContext {
-    pub assistant_message: AssistantMessage,
-    pub tool_call: ToolCall,
-    pub args: std.json.Value,
-    pub result: ToolResult,
-    pub is_error: bool,
-    pub duration_ms: Option<u64>,
-    pub context: AgentContext,
+/// Partial override for a finalized tool result. Omitted fields keep the
+/// executed result value. Replacing `content` without `structured_content`
+/// drops `structured_content`, matching pi-agent-core.
+pub struct AfterToolCallOverride {
+    pub content: Option<Vec<Content>>,
+    pub details: Option<std.json.Value>,
+    pub structured_content: Option<Option<std.json.Value>>,
+    pub usage: Option<Usage>,
+    pub is_error: Option<bool>,
+    pub terminate: Option<bool>,
 }
 
-pub struct AfterToolCallOverride {
-    pub result: Option<ToolResult>,
-    pub is_error: Option<bool>,
+pub fn AfterToolCallOverride.empty() -> AfterToolCallOverride {
+    AfterToolCallOverride {
+        content: .None,
+        details: .None,
+        structured_content: .None,
+        usage: .None,
+        is_error: .None,
+        terminate: .None,
+    }
 }
 
 pub fn AfterToolCallOverride.result_only(move result: ToolResult) -> AfterToolCallOverride {
-    AfterToolCallOverride { result: .Some(result), is_error: .None }
-}
-
-pub struct TurnContext {
-    pub message: AssistantMessage,
-    pub tool_results: Vec<ToolResultMessage>,
-    pub context: AgentContext,
-    pub new_messages: Vec<AgentMessage>,
+    let structured: Option<std.json.Value> = result.structured_content.clone()
+    let usage: Option<Usage> = result.usage.clone()
+    AfterToolCallOverride {
+        content: .Some(result.content.clone()),
+        details: .Some(result.details.clone()),
+        structured_content: .Some(structured),
+        usage,
+        is_error: .Some(result.is_error),
+        terminate: .Some(result.terminate),
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -431,6 +482,8 @@ pub struct AgentConfig {
     pub messages: Vec<AgentMessage>,
     pub tool_execution: ExecutionMode,
     pub session_id: Option<str>,
+    pub tools: Option<Vec<ToolSpec>>,
+    pub model_options: ModelOptions,
 }
 
 pub fn AgentConfig.new(move model: ModelSpec) -> AgentConfig {
@@ -441,6 +494,8 @@ pub fn AgentConfig.new(move model: ModelSpec) -> AgentConfig {
         messages: Vec.new(),
         tool_execution: .Parallel,
         session_id: .None,
+        tools: .None,
+        model_options: ModelOptions.default(),
     }
 }
 
@@ -448,6 +503,11 @@ pub struct AgentState {
     pub model: ModelSpec,
     pub thinking_level: ThinkingLevel,
     pub messages: Vec<AgentMessage>,
+    pub system_prompt: str,
+    pub tools: Vec<ToolSpec>,
     pub is_streaming: bool,
+    pub streaming_message: Option<AgentMessage>,
+    pub pending_tool_calls: Set<str>,
     pub error_message: Option<str>,
 }
+

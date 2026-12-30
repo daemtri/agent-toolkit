@@ -14,35 +14,40 @@ Every external boundary is an effect requested through `needs`:
 
 | Service | Purpose |
 | --- | --- |
-| `Model` | Open a `ModelRequest`, pull `ModelChunk` deltas/final message, close |
-| `ToolRuntime` | List tool specs, prepare/validate a call, execute a call |
-| `AgentEvents` | Emit `AgentEvent` lifecycle events (UI, logs, tests) |
+| `Model` | Open a `ModelRequest` (agent id + options), pull `ModelChunk` deltas/final, close |
+| `ToolRuntime` | List tool specs, prepare/validate a call, execute(agent_id, call, args) |
+| `AgentEvents` | Emit `(agent_id, AgentEvent)` lifecycle events |
 | `ContextPolicy` | `transform` context and `to_llm` conversion before model calls |
-| `AgentHooks` | `before_tool_call`, `after_tool_call`, `missing_tool_error`, `finish_turn`, `prepare_request`, `prepare_next_turn` |
-| `AgentQueues` | Steering and follow-up queues with `one_at_a_time` / `all` modes |
-| `AgentCancel` | Cooperative cancellation checked at chunk/tool/turn boundaries |
+| `AgentHooks` | Borrowed-context hooks: tool before/after, missing tool, finish turn, prepare request/next turn |
+| `AgentQueues` | Steering/follow-up queues keyed by agent id |
+| `AgentCancel` | Cooperative cancellation keyed by agent id |
 | `std.sys.Clock` | Timestamps and tool durations |
 | `std.tasks.Tasks` | Parallel tool batches |
+
+Per-agent state (queues, cancellation, event routing, tool loadout) is keyed or
+owned per agent, so multiple `Agent` values can share the same effect layers
+without cross-talk.
 
 ## Layers Provided
 
 - `Model.Scripted(scripts)` + `ModelProbe` — deterministic streaming model
 - `ToolRuntime.Scripted(specs, scripts)` + `ToolProbe` — deterministic tool layer
-- `AgentEvents.Record` + `EventLog` — in-memory event recording
+- `AgentEvents.Record` + `EventLog` — in-memory event recording (`records()`,
+  `events()`, `events_for(agent_id)`)
 - `AgentEvents.Null` — silent event sink
 - `ContextPolicy.Default` — pass-through transform, filters custom messages when converting to LLM messages
 - `AgentHooks.Default` — no-op hooks
-- `AgentQueues.Memory` — in-memory queues
-- `AgentQueues.Scripted(steering_batches, follow_up_batches)` — scripted queue injections
+- `AgentQueues.Memory` — per-agent in-memory queues
+- `AgentQueues.Scripted(agent_id, steering_batches, follow_up_batches)` — scripted queue injections
 - `AgentCancel.Default` — never cancelled
-- `AgentCancel.Memory` — toggleable cancellation flag
+- `AgentCancel.Memory` — per-agent cancellation flags
 
 ## Example with scripted layers
 
 ```blood
 provide {
-    Model.Scripted(scripts),
-    ToolRuntime.Scripted(tool_specs, tool_scripts),
+    Model.Scripted(move scripts),
+    ToolRuntime.Scripted(move tool_specs, move tool_scripts),
     AgentEvents.Record,
     ContextPolicy.Default,
     AgentHooks.Default,
@@ -55,31 +60,62 @@ provide {
     config.system_prompt = .Some("You are helpful.")
     let agent = Agent.new(move config)
     Agent.prompt_text(mut agent, "hello")?
-    // EventLog.events() has the full lifecycle trace.
+    // agent.state is updated live from lifecycle events.
+    // EventLog.events_for(Agent.id(agent)) returns this agent's trace.
 }
 ```
 
+## State and tools
+
+`AgentState` exposes `model`, `thinking_level`, `messages`, `system_prompt`,
+`tools`, `is_streaming`, `streaming_message`, `pending_tool_calls`, and
+`error_message`. State advances as each event is emitted, and surviving history
+is preserved when a hook fails mid-run.
+
+- `AgentConfig.tools = .None` uses the ambient `ToolRuntime.specs()` loadout;
+  `.Some(vec)` locks that agent to the given tool set (including an empty set).
+- `AgentConfig.model_options` carries `temperature`, `max_tokens`,
+  `cache_retention`, `transport`, headers, metadata, thinking budget, and retry
+  delay into `ModelRequest.options`.
+- `Agent.reset()` keeps the replayed system prompt as the new baseline.
+- `Agent.abort()` cancels only that agent id; model/tool layers can query
+  `AgentCancel.is_cancelled(agent_id)`.
+
 ## Connecting a real model
 
-Implement `Model` as a layer and pass requests to your provider client. Encode
-provider failures as `AgentError`; the loop converts an `open`/`next` failure
-into an error `AssistantMessage` (`stop_reason == .Error`), so the run still
-emits `message_start`/`message_end`/`turn_end`/`agent_end`.
+Implement `Model` as a layer and pass requests to your provider client. Each
+`ModelRequest` carries `agent_id` and `options`. Encode provider failures as
+`AgentError`; the loop converts an `open`/`next` failure into an error
+`AssistantMessage` (`stop_reason == .Error`), so the run still emits
+`message_start`/`message_end`/`turn_end`/`agent_end`.
 
 Tool layers implement `ToolRuntime`: `prepare` validates/normalizes arguments
-and returns `PreparedToolCall`; `execute` returns a `ToolResult` or fails
-`AgentError` (the core turns either into a tool result message). A tool layer
-may emit `tool_execution_update` events through `AgentEvents` while running.
+and returns `PreparedToolCall`; `execute(agent_id, call, args)` returns a
+`ToolResult` or fails `AgentError` (the core turns either into a tool result
+message). Execution layers may declare `needs { AgentEvents }` and emit
+`tool_execution_update` events using the passed `agent_id`.
+
+`AfterToolCallOverride` supports partial field overrides (`content`, `details`,
+`structured_content`, `usage`, `is_error`, `terminate`). Replacing `content`
+without `structured_content` drops `structured_content`.
 
 Parallel tool batches require the `ToolRuntime`, `AgentEvents`, and `AgentHooks`
 layers to be thread-safe/shareable; the built-in scripted and record layers are
-shareable. Use `std.tasks.PoolTasks` for multi-core execution or
+shareable. Tool tasks emit `tool_execution_end` directly and the root loop
+applies state cleanup and tool-result messages in assistant source order. Use
+`std.tasks.PoolTasks` for multi-core execution or
 `std.tasks.Tasks.Deterministic` in tests.
 
-## Limits
+## Design notes and limits
 
+- Cycle-safe hooks receive borrowed contexts instead of cloning transcripts;
+  per-turn hook snapshots do not copy full message history.
+- Model requests declare tools explicitly in `ModelRequest.tools` rather than
+  embedding tool-declaration diffs in system messages; system prompt updates are
+  replayed by joining system message contents.
 - No HTTP/SSE provider adapter is bundled.
-- Cancellation is cooperative at chunk/tool/turn boundaries.
+- Cancellation is cooperative at chunk/tool/turn boundaries; tools that need
+  mid-flight cancellation can poll `AgentCancel.is_cancelled(agent_id)`.
 - `Agent` operations are synchronous; external concurrent mutation of one
   `Agent` instance is not supported. Use `AgentQueues.Scripted` or hooks to test
   mid-run injection points.

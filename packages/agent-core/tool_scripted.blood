@@ -92,7 +92,7 @@ pub layer ToolRuntime.Scripted(
         PreparedToolCall { call: call.clone(), args, label: spec.label.clone() }
     }
 
-    fn execute(call: ToolCall, _args: std.json.Value) -> ToolResult fails { AgentError } {
+    fn execute(_agent_id: u64, call: ToolCall, _args: std.json.Value) -> ToolResult fails { AgentError } {
         let script = std.sync.Mutex.with<ScriptedToolsState, Option<ToolScript>>(state, |mut st: ScriptedToolsState| -> Option<ToolScript> {
             st.calls.push(call.clone())
             st.scripts.lookup(call.id)
