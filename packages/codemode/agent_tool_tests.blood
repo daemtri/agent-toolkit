@@ -1,0 +1,303 @@
+namespace codemode
+
+layer ToolTestGlobals: CodemodeGlobals {
+    fn call(name: str, _args_json: str) -> Result<str, str> {
+        if name == "answer" {
+            Result.Ok("5")
+        } else {
+            Result.Err("unknown global")
+        }
+    }
+}
+
+priv fn agent_tool_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+test "codemode result json encodes value outputs calls and store writes" {
+    let output: Vec<CodemodeOutput> = Vec.new()
+    output.push(CodemodeOutput.Text { text: "hello", console: false })
+    output.push(CodemodeOutput.Image { data: "YWJj", mime_type: "image/png" })
+    let calls: Vec<CodemodeCall> = Vec.new()
+    calls.push(CodemodeCall {
+        tool_name: "echo",
+        arguments_json: "{\"text\":\"hi\"}",
+        ok: true,
+        result_json: .Some("\"echoed\""),
+        error_message: .None,
+    })
+    calls.push(CodemodeCall {
+        tool_name: "bad",
+        arguments_json: "{}",
+        ok: false,
+        result_json: .None,
+        error_message: .Some("boom"),
+    })
+    let writes = CodemodeStoreWrites.empty()
+    writes.set.push(("counter", "6"))
+    writes.delete.push("drop")
+    let result = CodemodeResult {
+        ok: true,
+        value_json: .Some("{\"a\":1}"),
+        output,
+        calls,
+        store_writes: writes,
+        error: .None,
+    }
+    let json = codemode_result_to_json(result)
+    let root = agent_tool_parse(json)
+    match root.get_view("ok") {
+        .Some(value) => assert value.as_bool() is .Some(true),
+        .None => assert false,
+    }
+    match root.get_view("value") {
+        .Some(value) => {
+            match value.get_view("a") {
+                .Some(a) => assert a.as_u64() is .Some(1),
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match root.get_view("output") {
+        .Some(value) => {
+            assert value.len() == 2
+            match value.at_view(0) {
+                .Some(item) => match item.get_view("text") {
+                    .Some(text) => assert text.as_str() is .Some("hello"),
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+            match value.at_view(1) {
+                .Some(item) => match item.get_view("mimeType") {
+                    .Some(mime) => assert mime.as_str() is .Some("image/png"),
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match root.get_view("calls") {
+        .Some(value) => {
+            assert value.len() == 2
+            match value.at_view(0) {
+                .Some(call) => {
+                    match call.get_view("toolName") {
+                        .Some(name) => assert name.as_str() is .Some("echo"),
+                        .None => assert false,
+                    }
+                    match call.get_view("argumentsJson") {
+                        .Some(args) => assert args.as_str() is .Some("{\"text\":\"hi\"}"),
+                        .None => assert false,
+                    }
+                    match call.get_view("result") {
+                        .Some(res) => assert res.as_str() is .Some("echoed"),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            match value.at_view(1) {
+                .Some(call) => {
+                    match call.get_view("errorMessage") {
+                        .Some(err) => assert err.as_str() is .Some("boom"),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match root.get_view("storeWrites") {
+        .Some(writes_value) => {
+            match writes_value.get_view("set") {
+                .Some(set_value) => {
+                    match set_value.get_view("counter") {
+                        .Some(counter) => assert counter.as_u64() is .Some(6),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            match writes_value.get_view("delete") {
+                .Some(delete_value) => {
+                    assert delete_value.len() == 1
+                    match delete_value.at_view(0) {
+                        .Some(item) => assert item.as_str() is .Some("drop"),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    let failed = CodemodeResult.failure("timeout", "script timed out")
+    let failed_json = codemode_result_to_json(failed)
+    let failed_root = agent_tool_parse(failed_json)
+    match failed_root.get_view("ok") {
+        .Some(ok) => assert ok.as_bool() is .Some(false),
+        .None => assert false,
+    }
+    match failed_root.get_view("value") {
+        .Some(value) => assert value.is_null(),
+        .None => assert false,
+    }
+    match failed_root.get_view("error") {
+        .Some(error) => {
+            match error.get_view("kind") {
+                .Some(kind) => assert kind.as_str() is .Some("timeout"),
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "codemode tool runtime exposes codemode tool and delegates inner tools" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    specs.push(agent_core.ToolSpec.new("echo", "Echo", "Echo text"))
+    specs.push(agent_core.ToolSpec.new("codemode", "Old", "stale codemode spec"))
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    scripts.push(agent_core.ToolScript.ok("codemode-1", agent_core.ToolResult.text("echoed")))
+    scripts.push(agent_core.ToolScript.ok("echo-direct", agent_core.ToolResult.text("direct")))
+    let options = CodemodeOptions.default()
+    options.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+    options.globals.push(CodemodeGlobal.new("answer", "Answer", "{}"))
+
+    provide {
+        agent_core.ToolRuntime.Scripted(move specs, move scripts),
+        ToolTestGlobals,
+        CodemodeToolRuntime("codemode", move options),
+    } {
+        let all_specs = agent_core.ToolRuntime.specs()
+        assert all_specs.len() == 2
+        let has_codemode = false
+        let has_echo = false
+        for spec in all_specs {
+            if spec.name == "codemode" {
+                has_codemode = true
+                assert spec.parameters_json.contains("\"code\"")
+                assert spec.description.contains("echo(args:")
+            }
+            if spec.name == "echo" {
+                has_echo = true
+            }
+        }
+        assert has_codemode
+        assert has_echo
+
+        let call = agent_core.ToolCall {
+            id: "outer-1",
+            name: "codemode",
+            arguments_json: "{\"code\":\"const v = await tools.echo({text:'hi'}); const n = await answer(); text(v); return { v: v, n: n };\"}",
+        }
+        let prepared = agent_core.ToolRuntime.prepare(call.clone())?
+        assert prepared.label == "Code mode"
+        let result = agent_core.ToolRuntime.execute(7, call, prepared.args)?
+        assert !result.is_error
+        let joined = ""
+        for block in result.content.clone() {
+            match block {
+                .Text { text } => {
+                    joined.push(text.clone())
+                    joined.push("\n")
+                },
+                _ => (),
+            }
+        }
+        assert joined.contains("echoed")
+        assert joined.contains("{\"v\":\"echoed\",\"n\":5}")
+        let structured = match result.structured_content.clone() {
+            .Some(value) => value,
+            .None => fail agent_core.AgentError.new("missing structured content"),
+        }
+        match structured.get_view("ok") {
+            .Some(value) => assert value.as_bool() is .Some(true),
+            .None => assert false,
+        }
+        assert agent_core.ToolProbe.calls().len() == 1
+        assert agent_core.ToolProbe.calls()[0].name == "echo"
+
+        let echo_call = agent_core.ToolCall { id: "echo-direct", name: "echo", arguments_json: "{}" }
+        let echo_prepared = agent_core.ToolRuntime.prepare(echo_call.clone())?
+        assert echo_prepared.label == "Echo"
+        let echo_result = agent_core.ToolRuntime.execute(7, echo_call, echo_prepared.args)?
+        let direct = ""
+        for block in echo_result.content {
+            match block {
+                .Text { text } => direct.push(text.clone()),
+                _ => (),
+            }
+        }
+        assert direct == "direct"
+        assert agent_core.ToolProbe.calls().len() == 2
+
+        let bad_call = agent_core.ToolCall { id: "outer-2", name: "codemode", arguments_json: "{}" }
+        let bad_result = try agent_core.ToolRuntime.prepare(bad_call)
+        match bad_result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("code"),
+        }
+
+        let invalid_json = agent_core.ToolCall {
+            id: "outer-2b",
+            name: "codemode",
+            arguments_json: "{not json",
+        }
+        match try agent_core.ToolRuntime.prepare(invalid_json) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("valid JSON"),
+        }
+
+        let non_string_code = agent_core.ToolCall {
+            id: "outer-2c",
+            name: "codemode",
+            arguments_json: "{\"code\":42}",
+        }
+        match try agent_core.ToolRuntime.prepare(non_string_code) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("string 'code'"),
+        }
+
+        let empty_code = agent_core.ToolCall {
+            id: "outer-2d",
+            name: "codemode",
+            arguments_json: "{\"code\":\"\"}",
+        }
+        match try agent_core.ToolRuntime.prepare(empty_code) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("non-empty"),
+        }
+
+        let failing_call = agent_core.ToolCall {
+            id: "outer-3",
+            name: "codemode",
+            arguments_json: "{\"code\":\"throw new Error('boom')\"}",
+        }
+        let failing_prepared = agent_core.ToolRuntime.prepare(failing_call.clone())?
+        let failing_result = agent_core.ToolRuntime.execute(7, failing_call, failing_prepared.args)?
+        assert failing_result.is_error
+        let error_text = ""
+        for block in failing_result.content {
+            match block {
+                .Text { text } => error_text.push(text.clone()),
+                _ => (),
+            }
+        }
+        assert error_text.contains("codemode runtime: boom")
+        match failing_result.structured_content {
+            .Some(value) => {
+                match value.get_view("ok") {
+                    .Some(ok) => assert ok.as_bool() is .Some(false),
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

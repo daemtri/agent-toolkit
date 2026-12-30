@@ -1,0 +1,124 @@
+namespace codemode
+
+priv fn agent_parse_json(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn agent_code_from_value(args: std.json.Value) -> Option<str> {
+    match args.get_view("code") {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+pub fn codemode_tool_spec(tool_name: str, options: CodemodeOptions) -> agent_core.ToolSpec {
+    let description = "Run JavaScript in a sandbox. The input is the raw body of an async function. Tools are called as await tools.<name>(args); only the return value and text() output are returned. No Node/browser APIs or timers are available; reach files, commands, and the network through tools."
+    let declarations = render_codemode_declarations(options.tools.clone(), options.globals.clone())
+    if !declarations.is_empty() {
+        description.push("\n\nScript API declarations:\n")
+        description.push(declarations)
+    }
+    let spec = agent_core.ToolSpec.new(tool_name.clone(), "Code mode", description)
+    spec.parameters_json = "{\"type\":\"object\",\"required\":[\"code\"],\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript async function body\"}},\"additionalProperties\":false}"
+    spec
+}
+
+/// Wraps another `agent_core.ToolRuntime`, exposing a `codemode` tool whose
+/// nested tool calls go through the inner runtime and `CodemodeGlobals`.
+pub layer CodemodeToolRuntime(
+    move tool_name: str,
+    move options: CodemodeOptions,
+): agent_core.ToolRuntime
+needs { agent_core.ToolRuntime, CodemodeGlobals } {
+    fn specs() -> Vec<agent_core.ToolSpec> {
+        let out: Vec<agent_core.ToolSpec> = Vec.new()
+        for spec in agent_core.ToolRuntime.specs() {
+            if spec.name != tool_name {
+                out.push(spec.clone())
+            }
+        }
+        out.push(codemode_tool_spec(tool_name.clone(), options.clone()))
+        out
+    }
+
+    fn prepare(call: agent_core.ToolCall) -> agent_core.PreparedToolCall fails { agent_core.AgentError } {
+        if call.name != tool_name {
+            return agent_core.ToolRuntime.prepare(call)?
+        }
+        let .Some(parsed) = agent_parse_json(call.arguments_json) else {
+            fail agent_core.AgentError.new("codemode arguments must be valid JSON")
+        }
+        match agent_code_from_value(parsed.clone()) {
+            .Some(code) => {
+                if code.is_empty() {
+                    fail agent_core.AgentError.new("codemode requires a non-empty string 'code' argument")
+                }
+            },
+            .None => fail agent_core.AgentError.new("codemode requires a string 'code' argument"),
+        }
+        agent_core.PreparedToolCall {
+            call: call.clone(),
+            args: parsed,
+            label: "Code mode",
+        }
+    }
+
+    fn execute(
+        agent_id: u64,
+        call: agent_core.ToolCall,
+        args: std.json.Value,
+    ) -> agent_core.ToolResult fails { agent_core.AgentError } {
+        if call.name != tool_name {
+            return agent_core.ToolRuntime.execute(agent_id, call, args)?
+        }
+        let .Some(code) = agent_code_from_value(args) else {
+            fail agent_core.AgentError.new("codemode requires a string 'code' argument")
+        }
+        let result = run_codemode_effect(code, options.clone())
+        let structured_json = codemode_result_to_json(result.clone())
+        let structured = match agent_parse_json(structured_json) {
+            .Some(value) => value,
+            .None => std.json.Value.Null,
+        }
+        let content: Vec<agent_core.Content> = Vec.new()
+        for item in result.output.clone() {
+            match item {
+                .Text { text, .. } => content.push(agent_core.Content.Text { text: text.clone() }),
+                .Image { data, mime_type } => content.push(agent_core.Content.Image {
+                    data: data.clone(),
+                    mime_type: mime_type.clone(),
+                }),
+            }
+        }
+        match result.value_json.clone() {
+            .Some(value) => content.push(agent_core.Content.Text { text: value }),
+            .None => (),
+        }
+        if !result.ok {
+            let message = match result.error.clone() {
+                .Some(error) => {
+                    let out = "codemode "
+                    out.push(error.kind.clone())
+                    out.push(": ")
+                    out.push(error.message.clone())
+                    out
+                },
+                .None => "codemode failed",
+            }
+            content.push(agent_core.Content.Text { text: message })
+        }
+        if content.is_empty() {
+            content.push(agent_core.Content.Text { text: "codemode completed" })
+        }
+        let tool_result = agent_core.ToolResult.empty()
+        tool_result.content = content
+        tool_result.details = structured.clone()
+        tool_result.structured_content = .Some(structured)
+        tool_result.is_error = !result.ok
+        tool_result
+    }
+}

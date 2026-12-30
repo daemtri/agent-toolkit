@@ -1,0 +1,125 @@
+namespace codemode
+
+priv fn rj_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn rj_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn rj_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn rj_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn rj_field_raw(key: str, raw: str) -> str {
+    let out = rj_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn rj_field_str(key: str, value: str) -> str {
+    rj_field_raw(key, rj_quote(value))
+}
+
+priv fn rj_field_opt_str(key: str, value: Option<str>) -> str {
+    match value {
+        .Some(text) => rj_field_str(key, text),
+        .None => rj_field_raw(key, "null"),
+    }
+}
+
+priv fn rj_field_bool(key: str, value: bool) -> str {
+    rj_field_raw(key, if value { "true" } else { "false" })
+}
+
+priv fn rj_embedded_json(text: str) -> str {
+    match rj_parse(text) {
+        .Some(value) => std.json.Value.encode(value),
+        .None => "null",
+    }
+}
+
+/// Serializes a `CodemodeResult` into one JSON object for structured tool
+/// results, logs, and audit records.
+pub fn codemode_result_to_json(result: CodemodeResult) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(rj_field_bool("ok", result.ok))
+    match result.value_json.clone() {
+        .Some(text) => parts.push(rj_field_raw("value", rj_embedded_json(text))),
+        .None => parts.push(rj_field_raw("value", "null")),
+    }
+    match result.error.clone() {
+        .Some(error) => {
+            let error_parts: Vec<str> = Vec.new()
+            error_parts.push(rj_field_str("kind", error.kind))
+            error_parts.push(rj_field_str("message", error.message))
+            parts.push(rj_field_raw("error", rj_object(error_parts)))
+        },
+        .None => parts.push(rj_field_raw("error", "null")),
+    }
+    let output_parts: Vec<str> = Vec.new()
+    for item in result.output {
+        match item {
+            .Text { text, console } => {
+                let item_parts: Vec<str> = Vec.new()
+                item_parts.push(rj_field_str("type", "text"))
+                item_parts.push(rj_field_str("text", text))
+                item_parts.push(rj_field_bool("console", console))
+                output_parts.push(rj_object(item_parts))
+            },
+            .Image { data, mime_type } => {
+                let item_parts: Vec<str> = Vec.new()
+                item_parts.push(rj_field_str("type", "image"))
+                item_parts.push(rj_field_str("data", data))
+                item_parts.push(rj_field_str("mimeType", mime_type))
+                output_parts.push(rj_object(item_parts))
+            },
+        }
+    }
+    parts.push(rj_field_raw("output", rj_array(output_parts)))
+
+    let call_parts: Vec<str> = Vec.new()
+    for call in result.calls {
+        let cparts: Vec<str> = Vec.new()
+        cparts.push(rj_field_str("toolName", call.tool_name))
+        cparts.push(rj_field_str("argumentsJson", call.arguments_json))
+        cparts.push(rj_field_bool("ok", call.ok))
+        match call.result_json.clone() {
+            .Some(text) => cparts.push(rj_field_raw("result", rj_embedded_json(text))),
+            .None => cparts.push(rj_field_raw("result", "null")),
+        }
+        cparts.push(rj_field_opt_str("errorMessage", call.error_message))
+        call_parts.push(rj_object(cparts))
+    }
+    parts.push(rj_field_raw("calls", rj_array(call_parts)))
+
+    let set_parts: Vec<str> = Vec.new()
+    for entry in result.store_writes.set {
+        set_parts.push(rj_field_raw(entry.0, rj_embedded_json(entry.1)))
+    }
+    let delete_parts: Vec<str> = Vec.new()
+    for key in result.store_writes.delete {
+        delete_parts.push(rj_quote(key))
+    }
+    let writes_parts: Vec<str> = Vec.new()
+    writes_parts.push(rj_field_raw("set", rj_object(set_parts)))
+    writes_parts.push(rj_field_raw("delete", rj_array(delete_parts)))
+    parts.push(rj_field_raw("storeWrites", rj_object(writes_parts)))
+    rj_object(parts)
+}
