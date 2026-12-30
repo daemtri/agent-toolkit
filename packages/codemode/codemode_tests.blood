@@ -1,0 +1,215 @@
+namespace codemode
+
+test "codemode parses source options and rejects malformed source" {
+    let parsed = parse_codemode_source("// @options: {\"timeout_ms\": 500, \"max_output_tokens\": 200}\nreturn 1")?
+    assert parsed.timeout_ms is .Some(500)
+    assert parsed.max_output_tokens is .Some(200)
+    assert parsed.code.starts_with("\n")
+    assert !parsed.code.contains("@options")
+    let plain = parse_codemode_source("return 2")?
+    assert plain.timeout_ms is .None
+    assert plain.max_output_tokens is .None
+    assert plain.code == "return 2"
+
+    let empty = try { let _ = parse_codemode_source("   ")?; false } catch { CodemodeError { .. } => true }
+    assert empty
+    let bad_json = try { let _ = parse_codemode_source("// @options: nope\nreturn 1")?; false } catch {
+        CodemodeError { kind, .. } => kind == "source",
+    }
+    assert bad_json
+    let unknown = try { let _ = parse_codemode_source("// @options: {\"other\": 1}\nreturn 1")?; false } catch {
+        CodemodeError { .. } => true,
+    }
+    assert unknown
+    let non_positive = try { let _ = parse_codemode_source("// @options: {\"timeout_ms\": 0}\nreturn 1")?; false } catch {
+        CodemodeError { .. } => true,
+    }
+    assert non_positive
+    let no_code = try { let _ = parse_codemode_source("// @options: {}\n   \n")?; false } catch {
+        CodemodeError { kind, .. } => kind == "source",
+    }
+    assert no_code
+    let late = try { let _ = parse_codemode_source("return 1\n// @options: {}\n")?; false } catch {
+        CodemodeError { .. } => true,
+    }
+    assert late
+}
+
+test "codemode runs scripts with outputs store and exit" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let options = CodemodeOptions.default()
+        options.store.push(("counter", "5"))
+        let source = "text('hello');\nconsole.log('log', 1);\nconst v = load('counter') + 1;\nstore('counter', v);\nstore('drop', undefined);\nimage({ data: 'YWJj', mimeType: 'image/png' });\nreturn { answer: v };"
+        let result = run_codemode(source, options)
+        assert result.ok
+        assert result.error is .None
+        assert result.value_json is .Some("{\"answer\":6}")
+        assert result.output.len() == 3
+        match result.output[0] {
+            .Text { text, console } => {
+                assert text == "hello"
+                assert !console
+            },
+            _ => assert false,
+        }
+        match result.output[1] {
+            .Text { text, console } => {
+                assert text == "log 1"
+                assert console
+            },
+            _ => assert false,
+        }
+        match result.output[2] {
+            .Image { data, mime_type } => {
+                assert data == "YWJj"
+                assert mime_type == "image/png"
+            },
+            _ => assert false,
+        }
+        assert result.store_writes.set.len() == 1
+        assert result.store_writes.set[0].0 == "counter"
+        assert result.store_writes.set[0].1 == "6"
+        assert result.store_writes.delete.len() == 1
+        assert result.store_writes.delete[0] == "drop"
+        assert result.calls.is_empty()
+
+        let exit_options = CodemodeOptions.default()
+        let exit_result = run_codemode("text('before'); exit(); text('after'); return 9;", exit_options)
+        assert exit_result.ok
+        assert exit_result.output.len() == 1
+        match exit_result.output[0] {
+            .Text { text, .. } => assert text == "before",
+            _ => assert false,
+        }
+        assert exit_result.value_json is .None
+    }
+}
+
+test "codemode exit ignores pending tool calls" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    specs.push(agent_core.ToolSpec.new("echo", "Echo", "Echo text"))
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let options = CodemodeOptions.default()
+        options.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+        let result = run_codemode("text('stopped'); tools.echo({}); exit();", options)
+        assert result.ok
+        assert result.output.len() == 1
+        assert result.calls.is_empty()
+        assert agent_core.ToolProbe.calls().is_empty()
+    }
+}
+
+test "codemode calls injected tools with sanitized names and handles errors" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    specs.push(agent_core.ToolSpec.new("echo", "Echo", "Echo text"))
+    specs.push(agent_core.ToolSpec.new("bad", "Bad", "Failing tool"))
+    specs.push(agent_core.ToolSpec.new("my-tool", "My tool", "Hyphenated tool"))
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    scripts.push(agent_core.ToolScript.ok("codemode-1", agent_core.ToolResult.text("hello tool")))
+    scripts.push(agent_core.ToolScript.fail("codemode-2", "boom"))
+    scripts.push(agent_core.ToolScript.ok("codemode-3", agent_core.ToolResult.text("one")))
+    scripts.push(agent_core.ToolScript.ok("codemode-4", agent_core.ToolResult.text("two")))
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let options = CodemodeOptions.default()
+        options.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+        options.tools.push(CodemodeTool.new("bad", "Failing tool", "{}"))
+        options.tools.push(CodemodeTool.new("my-tool", "Hyphenated tool", "{}"))
+        let source = "const first = await tools.echo({ text: 'hi' });\ntext(first);\nlet caught = '';\ntry { await tools.bad({}); } catch (e) { caught = e.message; }\nconst a = await tools.my_tool({ n: 1 });\nconst b = await tools['my-tool']({ n: 2 });\nconst names = ALL_TOOLS.map(t => t.name).join(',');\nreturn { first: first, caught: caught, joined: a + b, names: names };"
+        let result = run_codemode(source, options)
+        assert result.ok
+        assert result.value_json is .Some("{\"first\":\"hello tool\",\"caught\":\"boom\",\"joined\":\"onetwo\",\"names\":\"echo,bad,my_tool\"}")
+        assert result.output.len() == 1
+        assert result.calls.len() == 4
+        assert result.calls[0].tool_name == "echo"
+        assert result.calls[0].arguments_json == "{\"text\":\"hi\"}"
+        assert result.calls[0].ok
+        assert result.calls[0].result_json is .Some("\"hello tool\"")
+        assert result.calls[1].tool_name == "bad"
+        assert !result.calls[1].ok
+        assert result.calls[1].result_json is .None
+        assert result.calls[1].error_message is .Some("boom")
+        assert result.calls[2].tool_name == "my-tool"
+        assert result.calls[2].arguments_json == "{\"n\":1}"
+        assert result.calls[3].tool_name == "my-tool"
+        assert result.calls[3].arguments_json == "{\"n\":2}"
+        assert agent_core.ToolProbe.calls().len() == 4
+    }
+}
+
+test "codemode reports timeout syntax runtime deadlock and invalid config" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let timeout_options = CodemodeOptions.default()
+        timeout_options.timeout_ms = 20
+        let timed = run_codemode("while (true) {}", timeout_options)
+        assert !timed.ok
+        match timed.error {
+            .Some(error) => assert error.kind == "timeout",
+            .None => assert false,
+        }
+
+        let syntax = run_codemode("return )", CodemodeOptions.default())
+        assert !syntax.ok
+        match syntax.error {
+            .Some(error) => assert error.kind == "syntax",
+            .None => assert false,
+        }
+
+        let runtime_error = run_codemode("throw new Error('boom')", CodemodeOptions.default())
+        assert !runtime_error.ok
+        match runtime_error.error {
+            .Some(error) => {
+                assert error.kind == "runtime"
+                assert error.message.contains("boom")
+            },
+            .None => assert false,
+        }
+
+        let deadlock_options = CodemodeOptions.default()
+        deadlock_options.timeout_ms = 500
+        let deadlock = run_codemode("await new Promise(function () {});", deadlock_options)
+        assert !deadlock.ok
+        match deadlock.error {
+            .Some(error) => assert error.kind == "deadlock",
+            .None => assert false,
+        }
+
+        let config_options = CodemodeOptions.default()
+        config_options.store.push(("broken", "not json"))
+        let config_error = run_codemode("return 1", config_options)
+        assert !config_error.ok
+        match config_error.error {
+            .Some(error) => assert error.kind == "config",
+            .None => assert false,
+        }
+    }
+}
+
+test "codemode source options override timeout and output budget" {
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let options = CodemodeOptions.default()
+        options.timeout_ms = 1000
+        let started = std.perf.now_ns()
+        let timed = run_codemode("// @options: {\"timeout_ms\": 15}\nwhile (true) {}", options)
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000
+        assert !timed.ok
+        assert elapsed_ms < 900
+        match timed.error {
+            .Some(error) => assert error.kind == "timeout",
+            .None => assert false,
+        }
+
+        let limited = run_codemode("// @options: {\"max_output_tokens\": 1}\ntext('abcdefgh'); return 1;", CodemodeOptions.default())
+        assert !limited.ok
+        match limited.error {
+            .Some(error) => assert error.message.contains("Output limit exceeded"),
+            .None => assert false,
+        }
+    }
+}

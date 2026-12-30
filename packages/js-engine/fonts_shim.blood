@@ -1,0 +1,33 @@
+/// Minimal word/sentence/grapheme boundary shim: one boundary per UTF-8 scalar.
+namespace fonts
+
+priv fn utf8_boundaries(text: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(0)
+    let offset = 0u64
+    for ch in text.chars() {
+        if ch > 65535 {
+            offset += 4
+        } else if ch > 2047 {
+            offset += 3
+        } else if ch > 127 {
+            offset += 2
+        } else {
+            offset += 1
+        }
+        out.push(offset)
+    }
+    out
+}
+
+pub fn grapheme_breaks(text: str) -> Vec<u64> {
+    utf8_boundaries(text)
+}
+
+pub fn intl_word_breaks(text: str) -> Vec<u64> {
+    utf8_boundaries(text)
+}
+
+pub fn sentence_breaks(text: str) -> Vec<u64> {
+    utf8_boundaries(text)
+}

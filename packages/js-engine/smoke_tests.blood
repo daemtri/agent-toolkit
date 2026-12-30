@@ -1,0 +1,38 @@
+namespace js
+
+test "js engine evaluates syntax, objects and json" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("1 + 2 * 3", "arith.js")? == Value.int(7)
+    let mapped = rt.eval_script("let a=[1,2,3]; a.map(x=>x*2).join(',')", "array.js")?
+    assert rt.to_text(mapped)? == "2,4,6"
+    let encoded = rt.eval_script("JSON.stringify({ok:true,n:[1,2]})", "json.js")?
+    assert rt.to_text(encoded)? == "{\"ok\":true,\"n\":[1,2]}"
+    assert rt.eval_script("function add(a,b){return a+b} Function('a','b','return a+b')(2,3)", "fn.js")? == Value.int(5)
+}
+
+test "js engine runs promises and jobs" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let out=''; Promise.resolve(41).then(v => { out = '' + (v + 1) }); 0", "promise.js")?
+    rt.run_jobs()?
+    let out = rt.eval_script("out", "read.js")?
+    assert rt.to_text(out)? == "42"
+    let _ = rt.eval_script("let sum=0; (async () => { for (let i=1;i<=3;i++) sum += await Promise.resolve(i) })(); 0", "async.js")?
+    rt.run_jobs()?
+    assert rt.eval_script("sum", "read2.js")? == Value.int(6)
+}
+
+test "js engine throws javascript errors and deadline terminates loops" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let thrown = try { let _ = rt.eval_script("throw new Error('boom')", "throw.js")?; "" } catch {
+        Throw { v } => rt.format_uncaught(v),
+    }
+    assert thrown.contains("boom")
+    rt.set_deadline(std.perf.now_ns() + 20_000_000)
+    let timed_out = try { let _ = rt.eval_script("while (true) {}", "loop.js")?; false } catch {
+        Throw { .. } => rt.terminated,
+    }
+    assert timed_out
+}

@@ -1,0 +1,119 @@
+namespace codemode
+
+@derive(Show)
+pub enum CodemodeOutput {
+    Text { text: str, console: bool },
+    Image { data: str, mime_type: str },
+}
+
+@derive(Show)
+pub struct CodemodeTool {
+    pub name: str,
+    pub description: str,
+    pub parameters_json: str,
+}
+
+pub fn CodemodeTool.new(
+    move name: str,
+    move description: str,
+    move parameters_json: str,
+) -> CodemodeTool {
+    CodemodeTool { name, description, parameters_json }
+}
+
+pub fn CodemodeTool.from_spec(spec: agent_core.ToolSpec) -> CodemodeTool {
+    CodemodeTool {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        parameters_json: spec.parameters_json.clone(),
+    }
+}
+
+@derive(Show)
+pub struct CodemodeCall {
+    pub tool_name: str,
+    pub arguments_json: str,
+    pub ok: bool,
+    pub result_json: Option<str>,
+    pub error_message: Option<str>,
+}
+
+@derive(Show)
+pub struct CodemodeStoreWrites {
+    pub set: Vec<(str, str)>,
+    pub delete: Vec<str>,
+}
+
+pub fn CodemodeStoreWrites.empty() -> CodemodeStoreWrites {
+    CodemodeStoreWrites { set: Vec.new(), delete: Vec.new() }
+}
+
+@derive(Show)
+pub struct CodemodeError {
+    pub kind: str,
+    pub message: str,
+}
+
+pub fn CodemodeError.new(move kind: str, move message: str) -> CodemodeError {
+    CodemodeError { kind, message }
+}
+
+@derive(Show)
+pub struct CodemodeResult {
+    pub ok: bool,
+    pub value_json: Option<str>,
+    pub output: Vec<CodemodeOutput>,
+    pub calls: Vec<CodemodeCall>,
+    pub store_writes: CodemodeStoreWrites,
+    pub error: Option<CodemodeError>,
+}
+
+pub fn CodemodeResult.failure(move kind: str, move message: str) -> CodemodeResult {
+    CodemodeResult {
+        ok: false,
+        value_json: .None,
+        output: Vec.new(),
+        calls: Vec.new(),
+        store_writes: CodemodeStoreWrites.empty(),
+        error: .Some(CodemodeError.new(move kind, move message)),
+    }
+}
+
+pub fn CodemodeResult.failure_with(
+    move kind: str,
+    move message: str,
+    move calls: Vec<CodemodeCall>,
+) -> CodemodeResult {
+    CodemodeResult {
+        ok: false,
+        value_json: .None,
+        output: Vec.new(),
+        calls,
+        store_writes: CodemodeStoreWrites.empty(),
+        error: .Some(CodemodeError.new(move kind, move message)),
+    }
+}
+
+pub struct CodemodeOptions {
+    pub timeout_ms: u64,
+    pub memory_limit_bytes: u64,
+    pub max_output_tokens: u64,
+    pub store: Vec<(str, str)>,
+    pub tools: Vec<CodemodeTool>,
+}
+
+pub fn CodemodeOptions.default() -> CodemodeOptions {
+    CodemodeOptions {
+        timeout_ms: 30_000,
+        memory_limit_bytes: 67_108_864,
+        max_output_tokens: 16_384,
+        store: Vec.new(),
+        tools: Vec.new(),
+    }
+}
+
+pub struct CodemodeSource {
+    pub code: str,
+    pub max_output_tokens: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}

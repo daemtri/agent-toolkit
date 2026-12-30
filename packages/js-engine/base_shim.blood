@@ -1,0 +1,8 @@
+namespace base
+
+/// Owned copy of `s` (from blood-browser's base package).
+pub fn own(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}

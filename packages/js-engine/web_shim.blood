@@ -1,0 +1,248 @@
+/// Minimal offline host shim for extracting blood-browser's JS engine without
+/// its browser/web-platform implementation.
+namespace web
+
+@derive(Copy, Eq, Show)
+pub struct Cause {
+    pub epoch: u32 = 0,
+    pub action: u32 = 0,
+    pub response: u64 = 0,
+}
+
+pub struct SyncHook {}
+
+pub struct Ref {
+    pub ix: u32,
+    pub cls: u8,
+}
+
+pub const CLS_DOM_EXCEPTION: u8 = 255
+
+pub struct Handle {
+    pub ix: u32,
+}
+
+pub struct ChangeLog {
+    pub truncated: bool,
+}
+
+pub struct Bindings {
+    pub realm: u32,
+}
+
+pub struct Slots {}
+
+pub struct DomState {}
+
+pub struct Events {}
+
+pub struct Clock {}
+
+pub fn Clock.add(clock: Clock, _label: str, _duration_us: u64) {
+    let _ = clock
+}
+
+pub struct Tools {
+    pub recording_coverage: bool,
+    pub coverage_epoch: u64,
+    pub language: str,
+    pub zone_name: str,
+}
+
+pub struct View {
+    pub debug_evals: bool,
+}
+
+pub struct PageOptions {
+    pub scripts: bool,
+    pub timings: bool,
+    pub random_seed: str,
+    pub memory_limit: u64,
+}
+
+pub struct Io {
+    pub seed: [u8; 32],
+    pub waker: Option<u8>,
+}
+
+pub fn Io.now_ms(io: Io) -> f64 {
+    let _ = io
+    std.perf.now_ns().to_f64() / 1_000_000.0
+}
+
+pub struct Bridge {
+    pub programs: Vec<js.ast.Program>,
+    pub publishing_heap: u32,
+    pub publishing_unit: u32,
+}
+
+pub struct HtmlState {
+    pub bridge: Bridge,
+}
+
+pub struct Host {
+    pub observe: bool,
+    pub observation: u32,
+    pub cause: Cause,
+    pub changes: ChangeLog,
+    pub script_cache: js.ScriptCache,
+    pub bindings: Bindings,
+    pub slots: Slots,
+    pub dom: DomState,
+    pub events: Events,
+    pub html_api: HtmlState,
+    pub io: Io,
+    pub view: View,
+    pub o: PageOptions,
+    pub at: u32,
+    pub tools: Tools,
+    pub clock: Clock,
+}
+
+pub fn Host.offline() -> Host fails { std.sys.IoError } {
+    Host {
+        observe: false,
+        observation: 0,
+        cause: Cause {},
+        changes: ChangeLog { truncated: false },
+        script_cache: js.ScriptCache.new(),
+        bindings: Bindings { realm: 0 },
+        slots: Slots {},
+        dom: DomState {},
+        events: Events {},
+        html_api: HtmlState {
+            bridge: Bridge {
+                programs: Vec.new(),
+                publishing_heap: 0,
+                publishing_unit: 0,
+            },
+        },
+        io: Io {
+            seed: [0u8; 32],
+            waker: Option.None,
+        },
+        view: View { debug_evals: false },
+        o: PageOptions {
+            scripts: false,
+            timings: false,
+            random_seed: "",
+            memory_limit: 268_435_456,
+        },
+        at: 0,
+        tools: Tools {
+            recording_coverage: false,
+            coverage_epoch: 0,
+            language: "",
+            zone_name: "",
+        },
+        clock: Clock {},
+    }
+}
+
+pub fn Host.close(_host: Host) {}
+
+pub fn Host.page_time_ms(_host: Host) -> f64 {
+    std.perf.now_ns().to_f64() / 1_000_000.0
+}
+
+pub fn Host.live_cause(host: Host, cause: Cause) -> Cause {
+    Cause {
+        epoch: host.observation,
+        action: cause.action,
+        response: cause.response,
+    }
+}
+
+pub fn eval_code(mut _rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    v
+}
+
+pub fn csp_eval(mut _rt: js.Runtime) -> Option<str> {
+    Option.None
+}
+
+pub fn function_code(mut _rt: js.Runtime, _text: str, _safe: bool) fails { js.Throw } {}
+
+pub fn is_trusted_script(_rt: js.Runtime, _v: js.Value) -> bool {
+    false
+}
+
+pub fn lazy_global(
+    mut _rt: js.Runtime,
+    _o: u32,
+    _key: js.Key,
+    _d: js.Desc,
+) -> Option<js.Desc> fails { js.Throw } {
+    Option.None
+}
+
+pub fn crosses(_rt: js.Runtime, _realm: u32) -> bool {
+    false
+}
+
+pub fn all_call(
+    mut _rt: js.Runtime,
+    f: js.Value,
+    _args: [js.Value],
+) -> js.Value fails { js.Throw } {
+    f
+}
+
+pub fn world_call(
+    mut _rt: js.Runtime,
+    _f: js.Value,
+    this: js.Value,
+    _args: [js.Value],
+    _target: js.Value,
+    _realm: u32,
+) -> js.Value fails { js.Throw } {
+    this
+}
+
+pub fn into_world(mut _rt: js.Runtime, v: js.Value, _realm: u32) -> js.Value {
+    v
+}
+
+pub fn home_or(_rt: js.Runtime, _v: js.Value, other: u32) -> u32 {
+    other
+}
+
+pub fn world_settle(mut _rt: js.Runtime, _p: js.Value, v: js.Value) -> js.Value {
+    v
+}
+
+pub fn muted_script(_rt: js.Runtime) -> bool {
+    false
+}
+
+pub fn handled_rejection(mut _rt: js.Runtime, _p: js.Value) {}
+
+pub fn mark_trees(mut _rt: js.Runtime) -> bool {
+    false
+}
+
+pub fn drop_wrappers(mut _rt: js.Runtime) {}
+
+pub fn trace_binding(mut _rt: js.Runtime, _o: u32) {}
+
+pub fn made_since(_rt: js.Runtime, _o: u32, _clock: u64) -> bool {
+    false
+}
+
+pub fn free_binding(mut _rt: js.Runtime, _o: u32) {}
+
+pub fn unwrap(_rt: js.Runtime, v: js.Value) -> Ref {
+    Ref { ix: v.ix(), cls: 0 }
+}
+
+pub fn DOMException_name(_rt: js.Runtime, _h: Handle) -> str {
+    ""
+}
+
+pub fn DOMException_message(_rt: js.Runtime, _h: Handle) -> str {
+    ""
+}
+
+pub fn node_projection(_rt: js.Runtime, _o: js.Value, _op: u32) -> js.Value {
+    js.EMPTY
+}

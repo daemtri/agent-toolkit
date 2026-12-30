@@ -1,0 +1,166 @@
+namespace codemode
+
+const OPTIONS_PREFIX: str = "// @options:"
+
+priv fn cm_parse_json(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn cm_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn cm_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn cm_field_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+priv fn cm_field_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn cm_object_fields_are_known(value: std.json.Value, allowed: Vec<str>) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            let i = 0u64
+            while i < keys.len() {
+                let key = keys.get(i).clone()
+                let known = false
+                let j = 0u64
+                while j < allowed.len() {
+                    if allowed[j] == key {
+                        known = true
+                    }
+                    j += 1
+                }
+                if !known {
+                    return false
+                }
+                i += 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv struct CmParsedOptions {
+    max_output_tokens: Option<u64>,
+    timeout_ms: Option<u64>,
+}
+
+priv fn cm_parse_options(text: str) -> Result<CmParsedOptions, CodemodeError> {
+    let .Some(value) = cm_parse_json(text.trim()) else {
+        return Result.Err(CodemodeError.new("source", "options line is not valid JSON"))
+    }
+    let allowed: Vec<str> = Vec.new()
+    allowed.push("max_output_tokens")
+    allowed.push("timeout_ms")
+    if !cm_object_fields_are_known(value, allowed) {
+        return Result.Err(CodemodeError.new("source", "options line has an unknown field"))
+    }
+    let max_output_tokens: Option<u64> = match cm_get(value, "max_output_tokens") {
+        .Some(field) => {
+            match field.as_u64() {
+                .Some(number) => {
+                    if number == 0 {
+                        return Result.Err(CodemodeError.new("source", "max_output_tokens must be positive"))
+                    }
+                    Option.Some(number)
+                },
+                .None => return Result.Err(CodemodeError.new("source", "max_output_tokens must be a positive integer")),
+            }
+        },
+        .None => Option.None,
+    }
+    let timeout_ms: Option<u64> = match cm_get(value, "timeout_ms") {
+        .Some(field) => {
+            match field.as_u64() {
+                .Some(number) => {
+                    if number == 0 {
+                        return Result.Err(CodemodeError.new("source", "timeout_ms must be positive"))
+                    }
+                    Option.Some(number)
+                },
+                .None => return Result.Err(CodemodeError.new("source", "timeout_ms must be a positive integer")),
+            }
+        },
+        .None => Option.None,
+    }
+    Result.Ok(CmParsedOptions { max_output_tokens, timeout_ms })
+}
+
+pub fn parse_codemode_source(source: str) -> CodemodeSource fails { CodemodeError } {
+    if source.trim().is_empty() {
+        fail CodemodeError.new("source", "source is empty")
+    }
+    let NO_NEWLINE = 0xFFFF_FFFF_FFFF_FFFFu64
+    let first_newline = source.find("\n") ?? NO_NEWLINE
+    let first_line = if first_newline == NO_NEWLINE {
+        source.trim()
+    } else {
+        source[..first_newline].trim()
+    }
+    let has_options = first_line.starts_with(OPTIONS_PREFIX)
+    let lines = source.lines()
+    if !has_options {
+        let i = 1u64
+        while i < lines.len() {
+            if lines[i].trim().starts_with(OPTIONS_PREFIX) {
+                fail CodemodeError.new("source", "options line must be the first line")
+            }
+            i += 1
+        }
+        return CodemodeSource {
+            code: source.clone(),
+            max_output_tokens: .None,
+            timeout_ms: .None,
+        }
+    }
+    let options_text = first_line[OPTIONS_PREFIX.len()..].trim()
+    let parsed = cm_parse_options(options_text)?
+    let max_output_tokens = parsed.max_output_tokens
+    let timeout_ms = parsed.timeout_ms
+
+    let body = if first_newline == NO_NEWLINE {
+        ""
+    } else {
+        source[first_newline + 1..].clone()
+    }
+    if body.trim().is_empty() {
+        fail CodemodeError.new("source", "options line has no code")
+    }
+    let code = "\n"
+    code.push(body)
+    let i = 1u64
+    while i < lines.len() {
+        if lines[i].trim().starts_with(OPTIONS_PREFIX) {
+            fail CodemodeError.new("source", "options line must be the first line")
+        }
+        i += 1
+    }
+    CodemodeSource {
+        code,
+        max_output_tokens,
+        timeout_ms,
+    }
+}

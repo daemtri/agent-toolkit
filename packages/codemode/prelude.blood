@@ -1,0 +1,300 @@
+namespace codemode
+
+pub fn javascript_prelude() -> str {
+    """
+(function () {
+  "use strict";
+  const state = {
+    initialized: false,
+    settled: false,
+    ok: false,
+    hasValue: false,
+    value: undefined,
+    error: null,
+    outputs: [],
+    outputChars: 0,
+    maxOutputChars: 65536,
+    pending: [],
+    nextPending: 1,
+    store: {},
+    storeChars: 0,
+    setWritesRaw: {},
+    deleteKeys: []
+  };
+
+  function identifier(name) {
+    let out = "";
+    const text = String(name);
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+      out += ok ? text[i] : "_";
+    }
+    if (out.length === 0) out = "_";
+    const first = out.charCodeAt(0);
+    if (first >= 48 && first <= 57) out = "_" + out;
+    return out;
+  }
+
+  function jsonValue(value) {
+    if (typeof value === "string") return value;
+    try {
+      const text = JSON.stringify(value);
+      if (text !== undefined) return text;
+    } catch (e) {
+      // Fall back to String below.
+    }
+    return String(value);
+  }
+
+  function addText(text, isConsole) {
+    const s = String(text);
+    state.outputChars += s.length;
+    if (state.maxOutputChars > 0 && state.outputChars > state.maxOutputChars) {
+      throw new RangeError("Output limit exceeded");
+    }
+    state.outputs.push({ type: "text", text: s, console: isConsole ? true : false });
+  }
+
+  function text(value) {
+    addText(jsonValue(value), false);
+  }
+
+  function image(input) {
+    let data = "";
+    let mime = "";
+    if (typeof input === "string") {
+      if (input.indexOf("data:") !== 0) {
+        throw new TypeError("image() requires a base64 data URL");
+      }
+      const comma = input.indexOf(",");
+      if (comma < 0) throw new TypeError("image() requires a base64 data URL");
+      const meta = input.slice(5, comma);
+      const semi = meta.indexOf(";base64");
+      if (semi < 0) throw new TypeError("image() requires a base64 data URL");
+      mime = meta.slice(0, semi) || "image/png";
+      data = input.slice(comma + 1);
+    } else if (input && typeof input === "object") {
+      if (typeof input.data === "string") {
+        data = input.data;
+        mime = input.mimeType || input.mime_type || "image/png";
+      }
+    }
+    if (!data || !mime) {
+      throw new TypeError("image() requires a base64 image block");
+    }
+    state.outputChars += data.length;
+    if (state.maxOutputChars > 0 && state.outputChars > state.maxOutputChars) {
+      throw new RangeError("Output limit exceeded");
+    }
+    state.outputs.push({ type: "image", data: data, mimeType: String(mime) });
+  }
+
+  const EXIT = { __codemodeExit: true };
+  function exit() {
+    throw EXIT;
+  }
+
+  function load(key) {
+    const k = String(key);
+    if (!Object.prototype.hasOwnProperty.call(state.store, k)) return undefined;
+    const raw = JSON.stringify(state.store[k]);
+    return raw === undefined ? undefined : JSON.parse(raw);
+  }
+
+  function store(key, value) {
+    const k = String(key);
+    if (value === undefined) {
+      if (Object.prototype.hasOwnProperty.call(state.store, k)) {
+        const oldRaw = JSON.stringify(state.store[k]);
+        if (oldRaw !== undefined) state.storeChars -= oldRaw.length;
+        delete state.store[k];
+      }
+      delete state.setWritesRaw[k];
+      if (state.deleteKeys.indexOf(k) < 0) state.deleteKeys.push(k);
+      return;
+    }
+    let raw;
+    try {
+      raw = JSON.stringify(value);
+    } catch (e) {
+      throw new TypeError("store value is not JSON-serializable");
+    }
+    if (raw === undefined) throw new TypeError("store value is not JSON-serializable");
+    if (raw.length > 262144) throw new RangeError("Store value is too large");
+    const hasOld = Object.prototype.hasOwnProperty.call(state.store, k);
+    const oldRaw = hasOld ? JSON.stringify(state.store[k]) : "";
+    const oldLen = oldRaw === undefined ? 0 : oldRaw.length;
+    const nextChars = state.storeChars - oldLen + raw.length;
+    if (nextChars > 1048576) throw new RangeError("Store total size is too large");
+    state.store[k] = JSON.parse(raw);
+    state.storeChars = nextChars;
+    state.setWritesRaw[k] = raw;
+    const di = state.deleteKeys.indexOf(k);
+    if (di >= 0) state.deleteKeys.splice(di, 1);
+  }
+
+  function consoleWrite(args) {
+    const parts = [];
+    for (let i = 0; i < args.length; i++) parts.push(jsonValue(args[i]));
+    addText(parts.join(" "), true);
+  }
+
+  const consoleObj = {
+    log: function () { consoleWrite(arguments); },
+    info: function () { consoleWrite(arguments); },
+    warn: function () { consoleWrite(arguments); },
+    error: function () { consoleWrite(arguments); },
+    debug: function () { consoleWrite(arguments); }
+  };
+  Object.freeze(consoleObj);
+
+  const toolsObj = {};
+  const allTools = [];
+
+  function makeTool(name) {
+    return function (args) {
+      let json;
+      try {
+        const input = args === undefined ? {} : args;
+        json = JSON.stringify(input);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+      if (json === undefined) {
+        return Promise.reject(new TypeError("Tool arguments are not JSON-serializable"));
+      }
+      return new Promise(function (resolve, reject) {
+        const id = "r" + (state.nextPending++);
+        state.pending.push({ id: id, name: name, argsJson: json, resolve: resolve, reject: reject });
+      });
+    };
+  }
+
+  function removePending(id) {
+    for (let i = 0; i < state.pending.length; i++) {
+      if (state.pending[i].id === id) {
+        const p = state.pending[i];
+        state.pending.splice(i, 1);
+        return p;
+      }
+    }
+    return null;
+  }
+
+  function resolvePending(id, resultJson) {
+    const p = removePending(id);
+    if (!p) return;
+    let value;
+    try {
+      value = JSON.parse(resultJson);
+    } catch (e) {
+      p.reject(e);
+      return;
+    }
+    p.resolve(value);
+  }
+
+  function rejectPending(id, message) {
+    const p = removePending(id);
+    if (p) p.reject(new Error(message));
+  }
+
+  function nextPending() {
+    if (state.pending.length === 0) return "";
+    const p = state.pending[0];
+    return JSON.stringify({ id: p.id, name: p.name, argsJson: p.argsJson });
+  }
+
+  function complete(ok, value, name, message) {
+    state.settled = true;
+    state.ok = ok ? true : false;
+    state.hasValue = value !== undefined;
+    state.value = value;
+    if (ok) {
+      state.error = null;
+    } else {
+      state.error = { name: String(name || "Error"), message: String(message || "") };
+    }
+  }
+
+  function defineGlobal(name, value) {
+    Object.defineProperty(globalThis, name, { value: value, writable: false, enumerable: false, configurable: false });
+  }
+
+  function init(options) {
+    if (state.initialized) throw new Error("codemode already initialized");
+    state.initialized = true;
+    state.maxOutputChars = options.maxOutputChars;
+    if (options.store) {
+      const keys = Object.keys(options.store);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const raw = JSON.stringify(options.store[k]);
+        if (raw === undefined) continue;
+        state.store[k] = JSON.parse(raw);
+        state.storeChars += raw.length;
+      }
+    }
+    const list = options.tools || [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const ident = identifier(t.name);
+      const fn = makeTool(t.name);
+      if (!Object.prototype.hasOwnProperty.call(toolsObj, t.name)) {
+        Object.defineProperty(toolsObj, t.name, { value: fn, enumerable: true, writable: false, configurable: false });
+      }
+      if (!Object.prototype.hasOwnProperty.call(toolsObj, ident)) {
+        Object.defineProperty(toolsObj, ident, { value: fn, enumerable: false, writable: false, configurable: false });
+      }
+      allTools.push({ name: ident, description: String(t.description || "") });
+    }
+    Object.freeze(toolsObj);
+    Object.freeze(allTools);
+    defineGlobal("tools", toolsObj);
+    defineGlobal("ALL_TOOLS", allTools);
+    defineGlobal("text", text);
+    defineGlobal("image", image);
+    defineGlobal("exit", exit);
+    defineGlobal("store", store);
+    defineGlobal("load", load);
+    defineGlobal("console", consoleObj);
+  }
+
+  function snapshot() {
+    const setObj = {};
+    const setKeys = Object.keys(state.setWritesRaw);
+    for (let i = 0; i < setKeys.length; i++) {
+      const k = setKeys[i];
+      setObj[k] = JSON.parse(state.setWritesRaw[k]);
+    }
+    let valueJson = null;
+    if (state.hasValue && state.value !== undefined) {
+      const raw = JSON.stringify(state.value);
+      if (raw !== undefined) valueJson = raw;
+    }
+    return JSON.stringify({
+      ok: state.ok,
+      valueJson: valueJson,
+      error: state.error,
+      outputs: state.outputs,
+      storeWrites: { set: setObj, delete: state.deleteKeys }
+    });
+  }
+
+  function hostCall(requestJson) {
+    const req = JSON.parse(requestJson);
+    if (req.op === "init") { init(req); return "ok"; }
+    if (req.op === "next") return nextPending();
+    if (req.op === "resolve") { resolvePending(req.id, req.resultJson); return "ok"; }
+    if (req.op === "reject") { rejectPending(req.id, req.message); return "ok"; }
+    if (req.op === "state") return JSON.stringify({ settled: state.settled, pending: state.pending.length });
+    if (req.op === "snapshot") return snapshot();
+    throw new Error("unknown codemode host operation");
+  }
+
+  Object.defineProperty(globalThis, "__cmHostCall", { value: hostCall, writable: false, enumerable: false, configurable: false });
+  Object.defineProperty(globalThis, "__cmComplete", { value: complete, writable: false, enumerable: false, configurable: false });
+})();
+"""
+}

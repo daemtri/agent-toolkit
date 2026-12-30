@@ -1,0 +1,482 @@
+namespace codemode
+
+priv fn run_json_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn run_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn run_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn run_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn run_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn run_array_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if !value.is_array() {
+        return out
+    }
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => out.push(item.to_owned()),
+            .None => (),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn run_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn run_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn run_field_raw(key: str, raw: str) -> str {
+    let out = run_json_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn run_field_str(key: str, value: str) -> str {
+    run_field_raw(key, run_json_quote(value))
+}
+
+priv fn run_host_call(mut rt: js.Runtime, request_json: str) -> str fails { js.Throw } {
+    let source = "__cmHostCall("
+    source.push(run_json_quote(request_json))
+    source.push(")")
+    let value = js.Runtime.eval_script(mut rt, source, "codemode-host")?
+    js.Runtime.to_text(mut rt, value)?
+}
+
+priv fn run_tool_allowed(tools: Vec<CodemodeTool>, name: str) -> bool {
+    let i = 0u64
+    while i < tools.len() {
+        if tools[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn run_tool_result_text(result: agent_core.ToolResult) -> str {
+    let out = ""
+    for block in result.content {
+        match block {
+            .Text { text } => {
+                if !out.is_empty() {
+                    out.push("\n")
+                }
+                out.push(text.clone())
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn run_tool_result_json(result: agent_core.ToolResult) -> str {
+    match result.structured_content.clone() {
+        .Some(value) => std.json.Value.encode(value),
+        .None => std.json.encode<str>(run_tool_result_text(result)),
+    }
+}
+
+priv fn run_build_init_request(
+    tools: Vec<CodemodeTool>,
+    store: Vec<(str, str)>,
+    max_output_chars: u64,
+) -> Result<str, CodemodeError> {
+    let tool_parts: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < tools.len() {
+        let tool = tools[i].clone()
+        if tool.name.is_empty() {
+            return Result.Err(CodemodeError.new("config", "tool name must not be empty"))
+        }
+        let parts: Vec<str> = Vec.new()
+        parts.push(run_field_str("name", tool.name))
+        parts.push(run_field_str("description", tool.description))
+        tool_parts.push(run_object(parts))
+        i += 1
+    }
+    let store_parts: Vec<str> = Vec.new()
+    let s = 0u64
+    while s < store.len() {
+        let entry = store[s].clone()
+        let .Some(value) = run_json_parse(entry.1) else {
+            return Result.Err(CodemodeError.new("config", "invalid JSON value for store key ${entry.0}"))
+        }
+        store_parts.push(run_field_raw(entry.0, std.json.Value.encode(value)))
+        s += 1
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push(run_field_raw("op", "\"init\""))
+    parts.push(run_field_raw("maxOutputChars", "${max_output_chars}"))
+    parts.push(run_field_raw("tools", run_array(tool_parts)))
+    parts.push(run_field_raw("store", run_object(store_parts)))
+    Result.Ok(run_object(parts))
+}
+
+priv fn run_build_wrapped_source(code: str) -> str {
+    let out = "(async function() {\n  try {\n    const __cmValue = await (async function() {\n"
+    out.push(code.clone())
+    out.push("\n    })();\n    __cmComplete(true, __cmValue, '', '');\n  } catch (__cmErr) {\n    if (__cmErr && __cmErr.__codemodeExit === true) {\n      __cmComplete(true, undefined, '', '');\n    } else {\n      __cmComplete(false, undefined, __cmErr && __cmErr.name ? String(__cmErr.name) : 'Error', __cmErr && __cmErr.message !== undefined ? String(__cmErr.message) : String(__cmErr));\n    }\n  }\n})();\n")
+    out
+}
+
+priv fn run_request_resolve(id: str, result_json: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(run_field_str("op", "resolve"))
+    parts.push(run_field_str("id", id))
+    parts.push(run_field_str("resultJson", result_json))
+    run_object(parts)
+}
+
+priv fn run_request_reject(id: str, message: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(run_field_str("op", "reject"))
+    parts.push(run_field_str("id", id))
+    parts.push(run_field_str("message", message))
+    run_object(parts)
+}
+
+priv fn run_js_failure(
+    mut rt: js.Runtime,
+    thrown: js.Throw,
+    move calls: Vec<CodemodeCall>,
+) -> CodemodeResult {
+    if rt.terminated {
+        let memory = rt.out_of_memory
+        let kind = if memory { "memory" } else { "timeout" }
+        let message = if memory { "script ran out of memory" } else { "script timed out" }
+        return CodemodeResult.failure_with(kind, message, move calls)
+    }
+    let message = js.Runtime.format_uncaught(mut rt, thrown.v)
+    let kind = if message.starts_with("SyntaxError") { "syntax" } else { "runtime" }
+    CodemodeResult.failure_with(kind, message, move calls)
+}
+
+priv fn run_parse_snapshot(snapshot_text: str, move calls: Vec<CodemodeCall>) -> CodemodeResult {
+    let .Some(root) = run_json_parse(snapshot_text) else {
+        return CodemodeResult.failure_with("internal", "invalid codemode snapshot", move calls)
+    }
+    let ok = run_bool(root, "ok") ?? false
+    let value_json = run_str(root, "valueJson")
+    let outputs: Vec<CodemodeOutput> = Vec.new()
+    match run_get(root, "outputs") {
+        .Some(outputs_value) => {
+            for item in run_array_items(outputs_value) {
+                let kind = run_str(item, "type") ?? ""
+                if kind == "text" {
+                    outputs.push(CodemodeOutput.Text {
+                        text: run_str(item, "text") ?? "",
+                        console: run_bool(item, "console") ?? false,
+                    })
+                } else if kind == "image" {
+                    outputs.push(CodemodeOutput.Image {
+                        data: run_str(item, "data") ?? "",
+                        mime_type: run_str(item, "mimeType") ?? "image/png",
+                    })
+                }
+            }
+        },
+        .None => (),
+    }
+    let error: Option<CodemodeError> = if ok {
+        Option.None
+    } else {
+        match run_get(root, "error") {
+            .Some(error_value) => {
+                let name = run_str(error_value, "name") ?? "Error"
+                let message = run_str(error_value, "message") ?? "script failed"
+                let kind = if name == "SyntaxError" { "syntax" } else { "runtime" }
+                Option.Some(CodemodeError.new(kind, message))
+            },
+            .None => Option.Some(CodemodeError.new("runtime", "script failed")),
+        }
+    }
+    let store_writes = if ok {
+        let writes = CodemodeStoreWrites.empty()
+        match run_get(root, "storeWrites") {
+            .Some(writes_value) => {
+                match run_get(writes_value, "set") {
+                    .Some(set_value) => {
+                        match set_value {
+                            .Object { keys, values } => {
+                                let i = 0u64
+                                while i < keys.len() {
+                                    let key = keys.get(i).clone()
+                                    let value = values.get(i).clone()
+                                    writes.set.push((key, std.json.Value.encode(value)))
+                                    i += 1
+                                }
+                            },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+                match run_get(writes_value, "delete") {
+                    .Some(delete_value) => {
+                        for item in run_array_items(delete_value) {
+                            if item.as_str() is .Some(key) {
+                                writes.delete.push(key)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        writes
+    } else {
+        CodemodeStoreWrites.empty()
+    }
+    CodemodeResult {
+        ok,
+        value_json,
+        output: outputs,
+        calls,
+        store_writes,
+        error,
+    }
+}
+
+/// Executes model-written JavaScript in an embedded JS runtime. The script can
+/// only reach injected tools, output/store helpers, and console capture; tools
+/// are validated against `options.tools` before any host `ToolRuntime` call.
+pub fn run_codemode(source_text: str, options: CodemodeOptions) -> CodemodeResult
+needs { agent_core.ToolRuntime } {
+    let parsed = match try parse_codemode_source(source_text) {
+        .Ok(value) => value,
+        .Err(error) => return CodemodeResult.failure(error.kind, error.message),
+    }
+    let timeout_ms = match parsed.timeout_ms {
+        .Some(value) => value,
+        .None => options.timeout_ms,
+    }
+    let max_tokens = match parsed.max_output_tokens {
+        .Some(value) => value,
+        .None => options.max_output_tokens,
+    }
+    let max_output_chars = if max_tokens > 1_000_000_000_000_000 {
+        4_000_000_000_000_000
+    } else {
+        max_tokens * 4
+    }
+    let init_request = match run_build_init_request(
+        options.tools.clone(),
+        options.store.clone(),
+        max_output_chars,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return CodemodeResult.failure(error.kind, error.message),
+    }
+
+    let rt = match try js.Runtime.new() {
+        .Ok(value) => value,
+        .Err(_) => return CodemodeResult.failure("internal", "failed to create JS runtime"),
+    }
+    defer rt.close()
+    rt.set_heap_limit(options.memory_limit_bytes)
+    let timeout_ns = if timeout_ms > 1_000_000_000_000 {
+        1_000_000_000_000_000_000
+    } else {
+        timeout_ms * 1_000_000
+    }
+    rt.set_deadline(std.perf.now_ns() + timeout_ns)
+
+    match try rt.eval_script(javascript_prelude(), "codemode-prelude.js") {
+        .Ok(_) => (),
+        .Err(_) => return CodemodeResult.failure("internal", "failed to initialize JS runtime"),
+    }
+    match try run_host_call(mut rt, init_request) {
+        .Ok(_) => (),
+        .Err(thrown) => return run_js_failure(mut rt, thrown, Vec.new()),
+    }
+
+    let wrapped = run_build_wrapped_source(parsed.code)
+    match try rt.eval_script(wrapped, "codemode.js") {
+        .Ok(_) => (),
+        .Err(thrown) => return run_js_failure(mut rt, thrown, Vec.new()),
+    }
+
+    let calls: Vec<CodemodeCall> = Vec.new()
+    let call_counter = 0u64
+    let done = false
+    while !done {
+        match try rt.run_jobs() {
+            .Ok(_) => (),
+            .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+        }
+        let state_text = match try run_host_call(mut rt, "{\"op\":\"state\"}") {
+            .Ok(value) => value,
+            .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+        }
+        let .Some(state_value) = run_json_parse(state_text) else {
+            return CodemodeResult.failure_with("internal", "invalid codemode state", calls)
+        }
+        if run_bool(state_value, "settled") ?? false {
+            done = true
+        } else {
+            let pending_json = match try run_host_call(mut rt, "{\"op\":\"next\"}") {
+                .Ok(value) => value,
+                .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+            }
+            if pending_json.is_empty() {
+                return CodemodeResult.failure_with(
+                    "deadlock",
+                    "script is waiting on a promise that can never settle",
+                    calls,
+                )
+            }
+            let .Some(pending) = run_json_parse(pending_json) else {
+                return CodemodeResult.failure_with("internal", "invalid pending tool request", calls)
+            }
+            let request_id = run_str(pending, "id") ?? ""
+            let tool_name = run_str(pending, "name") ?? ""
+            let args_json = run_str(pending, "argsJson") ?? "{}"
+            if !run_tool_allowed(options.tools.clone(), tool_name) {
+                let message = "Tool ${tool_name} is not available"
+                let reject_request = run_request_reject(request_id, message)
+                match try run_host_call(mut rt, reject_request) {
+                    .Ok(_) => (),
+                    .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                }
+                calls.push(CodemodeCall {
+                    tool_name,
+                    arguments_json: args_json,
+                    ok: false,
+                    result_json: Option.None,
+                    error_message: Option.Some(message.clone()),
+                })
+                continue
+            }
+            call_counter += 1
+            let call_id = "codemode-${call_counter}"
+            let call = agent_core.ToolCall {
+                id: call_id,
+                name: tool_name.clone(),
+                arguments_json: args_json.clone(),
+            }
+            let prepared = match try agent_core.ToolRuntime.prepare(call.clone()) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    let reject_request = run_request_reject(request_id, error.message.clone())
+                    match try run_host_call(mut rt, reject_request) {
+                        .Ok(_) => (),
+                        .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                    }
+                    calls.push(CodemodeCall {
+                        tool_name,
+                        arguments_json: args_json,
+                        ok: false,
+                        result_json: Option.None,
+                        error_message: Option.Some(error.message),
+                    })
+                    continue
+                },
+            }
+            let executed = match try agent_core.ToolRuntime.execute(0, call.clone(), prepared.args) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    let reject_request = run_request_reject(request_id, error.message.clone())
+                    match try run_host_call(mut rt, reject_request) {
+                        .Ok(_) => (),
+                        .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                    }
+                    calls.push(CodemodeCall {
+                        tool_name,
+                        arguments_json: args_json,
+                        ok: false,
+                        result_json: Option.None,
+                        error_message: Option.Some(error.message),
+                    })
+                    continue
+                },
+            }
+            if executed.is_error {
+                let mut_message = run_tool_result_text(executed)
+                let message = if mut_message.is_empty() {
+                    "Tool ${tool_name} failed"
+                } else {
+                    mut_message
+                }
+                let reject_request = run_request_reject(request_id, message.clone())
+                match try run_host_call(mut rt, reject_request) {
+                    .Ok(_) => (),
+                    .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                }
+                calls.push(CodemodeCall {
+                    tool_name,
+                    arguments_json: args_json,
+                    ok: false,
+                    result_json: Option.None,
+                    error_message: Option.Some(message.clone()),
+                })
+            } else {
+                let result_json = run_tool_result_json(executed)
+                let resolve_request = run_request_resolve(request_id, result_json.clone())
+                match try run_host_call(mut rt, resolve_request) {
+                    .Ok(_) => (),
+                    .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+                }
+                calls.push(CodemodeCall {
+                    tool_name,
+                    arguments_json: args_json,
+                    ok: true,
+                    result_json: Option.Some(result_json),
+                    error_message: Option.None,
+                })
+            }
+        }
+    }
+
+    let snapshot_text = match try run_host_call(mut rt, "{\"op\":\"snapshot\"}") {
+        .Ok(value) => value,
+        .Err(thrown) => return run_js_failure(mut rt, thrown, calls),
+    }
+    run_parse_snapshot(snapshot_text, calls)
+}
+
+/// Convenience wrapper returning `CodemodeOptions.default()`.
+pub fn execute(source_text: str) -> CodemodeResult needs { agent_core.ToolRuntime } {
+    run_codemode(source_text, CodemodeOptions.default())
+}
