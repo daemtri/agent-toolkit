@@ -920,3 +920,92 @@ test "auth env resolves domestic provider keys" {
         assert (Auth.api_key("siliconflow") ?? "") == "sk-sf"
     }
 }
+layer LiveProbeTransport(move response: TransportResponse): Transport needs { agent_core.EventLog } {
+    fn send(_req: TransportRequest) -> TransportResponse fails { AiError } {
+        fail AiError.new("live probe transport only supports stream_sse")
+    }
+
+    fn stream_sse(_req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { AiError } {
+        let events = sse_data_events(response.body)
+        let i = 0u64
+        let go = true
+        while go && i < events.len() {
+            let data = events.get_cloned(i) ?? ""
+            let keep = on_data(data)
+            let live = false
+            for event in agent_core.EventLog.events() {
+                match event {
+                    .MessageUpdate { .. } => live = true,
+                    _ => (),
+                }
+            }
+            if !live {
+                fail AiError.new("agent MessageUpdate was not emitted before SSE chunk ${i}")
+            }
+            if !keep {
+                go = false
+            } else {
+                i += 1
+            }
+        }
+        TransportResponse { status: response.status, headers: Vec.new(), body: "" }
+    }
+}
+
+test "model bridge streams tokens live through agent events" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" there\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let response = TransportResponse.ok(body)
+    let model = agent_core.ModelSpec {
+        id: "deepseek-chat",
+        name: "DeepSeek Chat",
+        provider: "deepseek",
+        api: "openai-completions",
+        context_window: 64000,
+        max_tokens: 4096,
+    }
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide {
+        LiveProbeTransport(move response),
+        Auth.Static([("deepseek", "sk-ds")]),
+        FauxProvider.Echo,
+        ModelCatalog.Builtin,
+        ModelBridge,
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.tasks.Tasks.Deterministic,
+        std.sys.Clock.Fixed,
+    } {
+        let config = agent_core.AgentConfig.new(model.clone())
+        let agent = agent_core.Agent.new(move config)
+        agent_core.Agent.prompt_text(mut agent, "hi")?
+        let text = ""
+        let updates = 0u64
+        for event in agent_core.EventLog.events() {
+            match event {
+                .MessageUpdate { .. } => updates += 1,
+                _ => (),
+            }
+        }
+        for message in agent.state.messages.clone() {
+            match message {
+                .Assistant(m) => {
+                    text = ""
+                    for block in m.content {
+                        match block {
+                            .Text { text: piece } => text.push(piece.clone()),
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert text == "Hi there"
+        assert updates >= 2
+    }
+}

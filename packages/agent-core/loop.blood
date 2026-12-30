@@ -118,6 +118,14 @@ priv fn allowed_tools(context: AgentContext) -> Vec<ToolSpec> needs { ToolRuntim
     }
 }
 
+priv struct AssistantStreamState {
+    partial: AssistantMessage,
+    started: bool,
+    failed: Option<AgentError>,
+    stopped: bool,
+    cancelled: bool,
+}
+
 priv fn stream_assistant_response(
     context: AgentContext,
     config: AgentLoopConfig,
@@ -137,9 +145,74 @@ fails { AgentError } {
         session_id: config.session_id.clone(),
         options: config.model_options.clone(),
     }
-    let open_result = try Model.open(request)
-    let turn = match open_result {
-        .Ok(value) => value,
+    if AgentCancel.is_cancelled(config.agent_id) {
+        let failure = failed_assistant(config.model.clone(), .Aborted, "Operation aborted")
+        let failure_message = AgentMessage.Assistant(failure.clone())
+        emit_event(config.agent_id, AgentEvent.MessageStart { message: failure_message.clone() }, on_event)?
+        emit_event(config.agent_id, AgentEvent.MessageEnd { message: failure_message }, on_event)?
+        return failure
+    }
+
+    let partial = AssistantMessage.empty(config.model.clone(), .Pending)
+    partial.timestamp_ms = now_ms()
+    let states: Vec<AssistantStreamState> = Vec.new()
+    states.push(AssistantStreamState {
+        partial,
+        started: false,
+        failed: .None,
+        stopped: false,
+        cancelled: false,
+    })
+
+    let stream_result = try Model.stream(request, |chunk: ModelChunk| -> bool {
+        if states[0].stopped {
+            return false
+        }
+        if AgentCancel.is_cancelled(config.agent_id) {
+            states[0].cancelled = true
+            return false
+        }
+        match chunk {
+            .Delta { delta } => {
+                if !states[0].started {
+                    states[0].started = true
+                    let start_message = AgentMessage.Assistant(states[0].partial.clone())
+                    let start_result = try emit_event(
+                        config.agent_id,
+                        AgentEvent.MessageStart { message: start_message },
+                        on_event,
+                    )
+                    match start_result {
+                        .Ok(_) => (),
+                        .Err(error) => {
+                            states[0].failed = .Some(error)
+                            states[0].stopped = true
+                            return false
+                        },
+                    }
+                }
+                let updated = apply_delta(states[0].partial.clone(), delta.clone())
+                states[0].partial = updated
+                let update_message = AgentMessage.Assistant(states[0].partial.clone())
+                let update_result = try emit_event(
+                    config.agent_id,
+                    AgentEvent.MessageUpdate { message: update_message, delta: delta.clone() },
+                    on_event,
+                )
+                match update_result {
+                    .Ok(_) => true,
+                    .Err(error) => {
+                        states[0].failed = .Some(error)
+                        states[0].stopped = true
+                        false
+                    },
+                }
+            },
+            .Final { .. } => true,
+        }
+    })
+
+    match stream_result {
         .Err(error) => {
             let stop_reason: StopReason = if AgentCancel.is_cancelled(config.agent_id) {
                 StopReason.Aborted
@@ -147,63 +220,49 @@ fails { AgentError } {
                 StopReason.Error
             }
             let failure = failed_assistant(config.model.clone(), stop_reason, error.message)
-            emit_event(config.agent_id, AgentEvent.MessageStart { message: AgentMessage.Assistant(failure.clone()) }, on_event)?
-            emit_event(config.agent_id, AgentEvent.MessageEnd { message: AgentMessage.Assistant(failure.clone()) }, on_event)?
+            let failure_message = AgentMessage.Assistant(failure.clone())
+            if states[0].started {
+                emit_event(config.agent_id, AgentEvent.MessageEnd { message: failure_message }, on_event)?
+            } else {
+                emit_event(config.agent_id, AgentEvent.MessageStart { message: failure_message.clone() }, on_event)?
+                emit_event(config.agent_id, AgentEvent.MessageEnd { message: failure_message }, on_event)?
+            }
             return failure
         },
-    }
-    defer Model.close(turn)
-
-    let partial = AssistantMessage.empty(config.model.clone(), .Pending)
-    partial.timestamp_ms = now_ms()
-    emit_event(config.agent_id, AgentEvent.MessageStart { message: AgentMessage.Assistant(partial.clone()) }, on_event)?
-
-    let done = false
-    let final_message = AssistantMessage.empty(config.model.clone(), .Error)
-    while !done {
-        if AgentCancel.is_cancelled(config.agent_id) {
-            final_message = failed_assistant(config.model.clone(), .Aborted, "Operation aborted")
-            done = true
-        } else {
-            let next_result = try Model.next(turn)
-            match next_result {
-                .Err(error) => {
-                    final_message = failed_assistant(config.model.clone(), .Error, error.message)
-                    done = true
-                },
-                .Ok(next) => {
-                    match next {
-                        .Some(.Delta { delta }) => {
-                            let updated = apply_delta(partial.clone(), delta.clone())
-                            partial = updated
-                            emit_event(config.agent_id, AgentEvent.MessageUpdate {
-                                message: AgentMessage.Assistant(partial.clone()),
-                                delta,
-                            }, on_event)?
-                        },
-                        .Some(.Final { message }) => {
-                            final_message = message
-                            done = true
-                        },
-                        .None => {
-                            final_message = failed_assistant(
-                                config.model.clone(),
-                                .Error,
-                                "Model stream ended without a final assistant message",
-                            )
-                            done = true
-                        },
-                    }
-                },
+        .Ok(final_message) => {
+            match states[0].failed.clone() {
+                .Some(error) => fail error,
+                .None => (),
             }
-        }
+            if states[0].cancelled || AgentCancel.is_cancelled(config.agent_id) {
+                let failure = failed_assistant(config.model.clone(), .Aborted, "Operation aborted")
+                let failure_message = AgentMessage.Assistant(failure.clone())
+                if !states[0].started {
+                    emit_event(config.agent_id, AgentEvent.MessageStart { message: failure_message.clone() }, on_event)?
+                }
+                emit_event(config.agent_id, AgentEvent.MessageEnd { message: failure_message }, on_event)?
+                return failure
+            }
+            if !states[0].started {
+                let start_message = AgentMessage.Assistant(states[0].partial.clone())
+                emit_event(
+                    config.agent_id,
+                    AgentEvent.MessageStart { message: start_message },
+                    on_event,
+                )?
+            }
+            let final_message = final_message
+            if final_message.timestamp_ms == 0 {
+                final_message.timestamp_ms = now_ms()
+            }
+            emit_event(
+                config.agent_id,
+                AgentEvent.MessageEnd { message: AgentMessage.Assistant(final_message.clone()) },
+                on_event,
+            )?
+            final_message
+        },
     }
-
-    if final_message.timestamp_ms == 0 {
-        final_message.timestamp_ms = now_ms()
-    }
-    emit_event(config.agent_id, AgentEvent.MessageEnd { message: AgentMessage.Assistant(final_message.clone()) }, on_event)?
-    final_message
 }
 
 priv fn tool_spec_by_name(specs: Vec<ToolSpec>, name: str) -> Option<ToolSpec> {

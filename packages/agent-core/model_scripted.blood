@@ -121,6 +121,32 @@ pub layer Model.Scripted(move scripts: Vec<ModelScript>): Model, ModelProbe {
         })
     }
 
+    fn stream(req: ModelRequest, on_chunk: (ModelChunk) -> bool) -> AssistantMessage fails { AgentError } {
+        let script = std.sync.Mutex.with<ScriptedModelState, Option<ModelScript>>(state, |mut st: ScriptedModelState| -> Option<ModelScript> {
+            st.requests.push(req.clone())
+            st.open_count += 1
+            st.scripts.try_remove(0)
+        })
+        let .Some(script) = script else {
+            fail AgentError.new("scripted model has no remaining scripted turns")
+        }
+        let message = script.message.clone()
+        let i = 0u64
+        let go = true
+        while go && i < script.deltas.len() {
+            let delta = script.deltas.get_cloned(i) ?? AssistantDelta.Text { index: 0, delta: "" }
+            if !on_chunk(ModelChunk.Delta { delta }) {
+                go = false
+            } else {
+                i += 1
+            }
+        }
+        if go {
+            let _ = on_chunk(ModelChunk.Final { message: message.clone() })
+        }
+        message
+    }
+
     fn requests() -> Vec<ModelRequest> {
         std.sync.Mutex.with<ScriptedModelState, Vec<ModelRequest>>(state, |mut st: ScriptedModelState| -> Vec<ModelRequest> {
             st.requests.clone()

@@ -6,6 +6,9 @@ pub service Model {
     fn open(req: ModelRequest) -> ModelTurn fails { AgentError };
     fn next(turn: ModelTurn) -> Option<ModelChunk> fails { AgentError };
     fn close(turn: ModelTurn);
+    /// Streams chunks to `on_chunk` as they arrive and returns the final
+    /// assistant message. Returning `false` from `on_chunk` stops consumption.
+    fn stream(req: ModelRequest, on_chunk: (ModelChunk) -> bool) -> AssistantMessage fails { AgentError };
 }
 
 /// Effectful tool boundary. `prepare` normalizes and validates arguments;

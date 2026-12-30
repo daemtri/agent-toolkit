@@ -169,6 +169,46 @@ test "scripted model streams deltas then final message" {
     }
 }
 
+test "scripted model stream emits deltas then final message" {
+    let model = t_model()
+    let deltas: Vec<AssistantDelta> = Vec.new()
+    deltas.push(AssistantDelta.Text { index: 0, delta: "hel" })
+    deltas.push(AssistantDelta.Text { index: 0, delta: "lo" })
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas, message: ModelScript.text("hello", model.clone()).message })
+    provide { Model.Scripted(move scripts) } {
+        let chunks: Vec<ModelChunk> = Vec.new()
+        let final = Model.stream(t_request(model.clone(), "hi"), |chunk: ModelChunk| -> bool {
+            chunks.push(chunk.clone())
+            true
+        })?
+        assert final.stop_reason == .Stop
+        assert chunks.len() == 3
+        assert chunks[0] is .Delta { .. }
+        assert chunks[1] is .Delta { .. }
+        assert chunks[2] is .Final { .. }
+        assert ModelProbe.open_count() == 1
+    }
+}
+
+test "scripted model stream stops when consumer returns false" {
+    let model = t_model()
+    let deltas: Vec<AssistantDelta> = Vec.new()
+    deltas.push(AssistantDelta.Text { index: 0, delta: "one" })
+    deltas.push(AssistantDelta.Text { index: 0, delta: "two" })
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas, message: ModelScript.text("onetwo", model.clone()).message })
+    provide { Model.Scripted(move scripts) } {
+        let count = 0u64
+        let final = Model.stream(t_request(model.clone(), "hi"), |_chunk: ModelChunk| -> bool {
+            count += 1
+            false
+        })?
+        assert count == 1
+        assert final.stop_reason == .Stop
+    }
+}
+
 test "scripted model fails when exhausted" {
     let scripts: Vec<ModelScript> = Vec.new()
     provide { Model.Scripted(move scripts) } {

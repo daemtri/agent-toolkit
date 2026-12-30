@@ -220,6 +220,60 @@ priv fn bridge_tool_call_at(partial: AssistantMessage, index: u64) -> Option<Too
     }
 }
 
+priv fn bridge_event_chunk(
+    model_spec: agent_core.ModelSpec,
+    event: AssistantEvent,
+) -> Option<agent_core.ModelChunk> {
+    match event {
+        .Start { .. } => Option.None,
+        .TextStart { content_index, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .TextStart { index: content_index },
+        }),
+        .TextDelta { content_index, delta, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .Text { index: content_index, delta: delta.clone() },
+        }),
+        .TextEnd { content_index, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .TextEnd { index: content_index },
+        }),
+        .ThinkingStart { content_index, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .ThinkingStart { index: content_index },
+        }),
+        .ThinkingDelta { content_index, delta, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .Thinking { index: content_index, delta: delta.clone() },
+        }),
+        .ThinkingEnd { content_index, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .ThinkingEnd { index: content_index },
+        }),
+        .ToolCallStart { content_index, partial } => {
+            match bridge_tool_call_at(partial, content_index) {
+                .Some(call) => Option.Some(agent_core.ModelChunk.Delta {
+                    delta: .ToolCallStart { index: content_index, id: call.id, name: call.name },
+                }),
+                .None => Option.None,
+            }
+        },
+        .ToolCallDelta { content_index, delta, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .ToolCallDelta { index: content_index, delta: delta.clone() },
+        }),
+        .ToolCallEnd { content_index, tool_call, .. } => Option.Some(agent_core.ModelChunk.Delta {
+            delta: .ToolCallEnd {
+                index: content_index,
+                tool_call: agent_core.ToolCall {
+                    id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    arguments_json: tool_call.arguments_json.clone(),
+                },
+            },
+        }),
+        .Done { message: final_message, .. } => Option.Some(agent_core.ModelChunk.Final {
+            message: bridge_assistant_message(model_spec, final_message),
+        }),
+        .Error { error, .. } => Option.Some(agent_core.ModelChunk.Final {
+            message: bridge_assistant_message(model_spec, error),
+        }),
+    }
+}
+
 priv fn bridge_stream_chunks(
     model_spec: agent_core.ModelSpec,
     stream: AssistantStream,
@@ -228,59 +282,14 @@ priv fn bridge_stream_chunks(
     let message = stream.message.clone()
     let mut_final_seen = false
     for event in stream.events {
-        match event {
-            .Start { .. } => (),
-            .TextStart { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .TextStart { index: content_index },
-            }),
-            .TextDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .Text { index: content_index, delta: delta.clone() },
-            }),
-            .TextEnd { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .TextEnd { index: content_index },
-            }),
-            .ThinkingStart { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .ThinkingStart { index: content_index },
-            }),
-            .ThinkingDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .Thinking { index: content_index, delta: delta.clone() },
-            }),
-            .ThinkingEnd { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .ThinkingEnd { index: content_index },
-            }),
-            .ToolCallStart { content_index, partial } => {
-                match bridge_tool_call_at(partial, content_index) {
-                    .Some(call) => chunks.push(agent_core.ModelChunk.Delta {
-                        delta: .ToolCallStart { index: content_index, id: call.id, name: call.name },
-                    }),
-                    .None => (),
+        match bridge_event_chunk(model_spec, event) {
+            .Some(chunk) => {
+                if chunk is .Final { .. } {
+                    mut_final_seen = true
                 }
+                chunks.push(chunk)
             },
-            .ToolCallDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .ToolCallDelta { index: content_index, delta: delta.clone() },
-            }),
-            .ToolCallEnd { content_index, tool_call, .. } => chunks.push(agent_core.ModelChunk.Delta {
-                delta: .ToolCallEnd {
-                    index: content_index,
-                    tool_call: agent_core.ToolCall {
-                        id: tool_call.id,
-                        name: tool_call.name,
-                        arguments_json: tool_call.arguments_json,
-                    },
-                },
-            }),
-            .Done { message: final_message, .. } => {
-                chunks.push(agent_core.ModelChunk.Final {
-                    message: bridge_assistant_message(model_spec, final_message),
-                })
-                mut_final_seen = true
-            },
-            .Error { error, .. } => {
-                chunks.push(agent_core.ModelChunk.Final {
-                    message: bridge_assistant_message(model_spec, error),
-                })
-                mut_final_seen = true
-            },
+            .None => (),
         }
     }
     if !mut_final_seen {
@@ -345,5 +354,38 @@ pub layer ModelBridge: agent_core.Model needs { Transport, Auth, FauxProvider, M
         std.sync.Mutex.with<BridgeState, ()>(state, |mut st: BridgeState| {
             let _ = st.streams.remove(turn.id)
         })
+    }
+
+    fn stream(
+        req: agent_core.ModelRequest,
+        on_chunk: (agent_core.ModelChunk) -> bool,
+    ) -> agent_core.AssistantMessage fails { agent_core.AgentError } {
+        let model_spec = req.model.clone()
+        let ai_model = bridge_model(model_spec.clone(), req.thinking_level)
+        let context = bridge_context(req)
+        let options = bridge_options(req)
+        let flags: Vec<u8> = Vec.new()
+        flags.push(0)
+        let stream = stream_simple_observing(ai_model, context, options, |event: AssistantEvent| {
+            if flags[0] & 2 != 0 {
+                return
+            }
+            match bridge_event_chunk(model_spec.clone(), event) {
+                .Some(chunk) => {
+                    if chunk is .Final { .. } {
+                        flags[0] = flags[0] | 1
+                    }
+                    if !on_chunk(chunk) {
+                        flags[0] = flags[0] | 2
+                    }
+                },
+                .None => (),
+            }
+        })
+        let message = bridge_assistant_message(model_spec.clone(), stream.message.clone())
+        if flags[0] & 1 == 0 && flags[0] & 2 == 0 {
+            let _ = on_chunk(agent_core.ModelChunk.Final { message: message.clone() })
+        }
+        message
     }
 }
