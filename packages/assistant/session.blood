@@ -1,0 +1,601 @@
+namespace assistant
+
+pub struct Session {
+    pub id: str,
+    pub user_id: str,
+    pub title: str,
+    pub system_prompt: str,
+    pub messages: Vec<agent_core.AgentMessage>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+pub fn Session.new(move id: str, move user_id: str) -> Session {
+    Session {
+        id,
+        user_id,
+        title: "",
+        system_prompt: "",
+        messages: Vec.new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
+pub struct SessionRun {
+    pub id: str,
+    pub session_id: str,
+    pub status: str,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub error_message: Option<str>,
+}
+
+pub fn SessionRun.new(move id: str, move session_id: str, started_at_ms: u64) -> SessionRun {
+    SessionRun {
+        id,
+        session_id,
+        status: "running",
+        started_at_ms,
+        finished_at_ms: .None,
+        error_message: .None,
+    }
+}
+
+pub service SessionStore {
+    fn save_session(session: Session);
+    fn load_session(session_id: str) -> Option<Session>;
+    fn list_sessions(user_id: str) -> Vec<Session>;
+    fn delete_session(session_id: str) -> bool;
+    fn append_message(session_id: str, message: agent_core.AgentMessage) -> bool;
+    fn save_run(run: SessionRun);
+    fn load_run(run_id: str) -> Option<SessionRun>;
+    fn list_runs(session_id: str) -> Vec<SessionRun>;
+}
+
+struct SessionStoreState {
+    sessions: Map<str, Session>,
+    runs: Map<str, SessionRun>,
+}
+
+priv fn session_store_state_new() -> std.sync.Mutex<SessionStoreState> {
+    std.sync.Mutex.new(SessionStoreState { sessions: Map.new(), runs: Map.new() })
+}
+
+pub layer SessionStore.Memory: SessionStore {
+    let state: std.sync.Mutex<SessionStoreState> = session_store_state_new()
+
+    fn save_session(session: Session) {
+        std.sync.Mutex.with<SessionStoreState, ()>(state, |mut store: SessionStoreState| {
+            store.sessions.insert(session.id.clone(), session.clone())
+        })
+    }
+
+    fn load_session(session_id: str) -> Option<Session> {
+        std.sync.Mutex.with<SessionStoreState, Option<Session>>(state, |mut store: SessionStoreState| -> Option<Session> {
+            store.sessions.lookup(session_id)
+        })
+    }
+
+    fn list_sessions(user_id: str) -> Vec<Session> {
+        std.sync.Mutex.with<SessionStoreState, Vec<Session>>(state, |mut store: SessionStoreState| -> Vec<Session> {
+            let out: Vec<Session> = Vec.new()
+            for session in store.sessions.values() {
+                if session.user_id == user_id {
+                    out.push(session.clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn delete_session(session_id: str) -> bool {
+        std.sync.Mutex.with<SessionStoreState, bool>(state, |mut store: SessionStoreState| -> bool {
+            match store.sessions.remove(session_id) {
+                .Some(_) => true,
+                .None => false,
+            }
+        })
+    }
+
+    fn append_message(session_id: str, message: agent_core.AgentMessage) -> bool {
+        std.sync.Mutex.with<SessionStoreState, bool>(state, |mut store: SessionStoreState| -> bool {
+            match store.sessions.lookup(session_id) {
+                .Some(existing) => {
+                    let updated = existing
+                    updated.messages.push(message.clone())
+                    store.sessions.insert(updated.id.clone(), updated)
+                    true
+                },
+                .None => false,
+            }
+        })
+    }
+
+    fn save_run(run: SessionRun) {
+        std.sync.Mutex.with<SessionStoreState, ()>(state, |mut store: SessionStoreState| {
+            store.runs.insert(run.id.clone(), run.clone())
+        })
+    }
+
+    fn load_run(run_id: str) -> Option<SessionRun> {
+        std.sync.Mutex.with<SessionStoreState, Option<SessionRun>>(state, |mut store: SessionStoreState| -> Option<SessionRun> {
+            store.runs.lookup(run_id)
+        })
+    }
+
+    fn list_runs(session_id: str) -> Vec<SessionRun> {
+        std.sync.Mutex.with<SessionStoreState, Vec<SessionRun>>(state, |mut store: SessionStoreState| -> Vec<SessionRun> {
+            let out: Vec<SessionRun> = Vec.new()
+            for run in store.runs.values() {
+                if run.session_id == session_id {
+                    out.push(run.clone())
+                }
+            }
+            out
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON codecs for sessions, runs, and agent messages.
+// ---------------------------------------------------------------------------
+
+priv fn j_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn j_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn j_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn j_field_str(key: str, value: str) -> str {
+    let out = j_quote(key)
+    out.push(":")
+    out.push(j_quote(value))
+    out
+}
+
+priv fn j_field_raw(key: str, raw: str) -> str {
+    let out = j_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn j_field_u64(key: str, value: u64) -> str {
+    j_field_raw(key, "${value}")
+}
+
+priv fn j_field_bool(key: str, value: bool) -> str {
+    if value {
+        j_field_raw(key, "true")
+    } else {
+        j_field_raw(key, "false")
+    }
+}
+
+priv fn j_field_opt_str(key: str, value: Option<str>) -> str {
+    match value {
+        .Some(text) => j_field_str(key, text),
+        .None => j_field_raw(key, "null"),
+    }
+}
+
+priv fn j_field_opt_u64(key: str, value: Option<u64>) -> str {
+    match value {
+        .Some(n) => j_field_u64(key, n),
+        .None => j_field_raw(key, "null"),
+    }
+}
+
+pub fn json_parse_value(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn v_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn v_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn v_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+priv fn v_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn j_content(block: agent_core.Content) -> str {
+    match block {
+        .Text { text } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "text"))
+            parts.push(j_field_str("text", text))
+            j_object(parts)
+        },
+        .Thinking { text, signature } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "thinking"))
+            parts.push(j_field_str("text", text))
+            parts.push(j_field_opt_str("signature", signature))
+            j_object(parts)
+        },
+        .ToolCall { call } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "tool_call"))
+            parts.push(j_field_str("id", call.id))
+            parts.push(j_field_str("name", call.name))
+            parts.push(j_field_str("arguments_json", call.arguments_json))
+            j_object(parts)
+        },
+        .Image { data, mime_type } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "image"))
+            parts.push(j_field_str("data", data))
+            parts.push(j_field_str("mime_type", mime_type))
+            j_object(parts)
+        },
+    }
+}
+
+priv fn j_contents(blocks: Vec<agent_core.Content>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for block in blocks {
+        parts.push(j_content(block))
+    }
+    j_array(parts)
+}
+
+priv fn decode_content(value: std.json.Value) -> Option<agent_core.Content> {
+    let kind = v_str(value, "type") ?? ""
+    match kind {
+        "text" => Option.Some(agent_core.Content.Text { text: v_str(value, "text") ?? "" }),
+        "thinking" => Option.Some(agent_core.Content.Thinking {
+            text: v_str(value, "text") ?? "",
+            signature: v_str(value, "signature"),
+        }),
+        "tool_call" => Option.Some(agent_core.Content.ToolCall {
+            call: agent_core.ToolCall {
+                id: v_str(value, "id") ?? "",
+                name: v_str(value, "name") ?? "",
+                arguments_json: v_str(value, "arguments_json") ?? "",
+            },
+        }),
+        "image" => Option.Some(agent_core.Content.Image {
+            data: v_str(value, "data") ?? "",
+            mime_type: v_str(value, "mime_type") ?? "",
+        }),
+        _ => Option.None,
+    }
+}
+
+priv fn decode_contents(value: std.json.Value) -> Option<Vec<agent_core.Content>> {
+    if !value.is_array() {
+        return Option.None
+    }
+    let out: Vec<agent_core.Content> = Vec.new()
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => {
+                match decode_content(item.to_owned()) {
+                    .Some(block) => out.push(block),
+                    .None => return Option.None,
+                }
+            },
+            .None => return Option.None,
+        }
+        i += 1
+    }
+    Option.Some(out)
+}
+
+priv fn j_usage(usage: agent_core.Usage) -> str {
+    let cost_parts: Vec<str> = Vec.new()
+    cost_parts.push(j_field_raw("input", "${usage.cost.input}"))
+    cost_parts.push(j_field_raw("output", "${usage.cost.output}"))
+    cost_parts.push(j_field_raw("cache_read", "${usage.cost.cache_read}"))
+    cost_parts.push(j_field_raw("cache_write", "${usage.cost.cache_write}"))
+    cost_parts.push(j_field_raw("total", "${usage.cost.total}"))
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_u64("input_tokens", usage.input_tokens))
+    parts.push(j_field_u64("output_tokens", usage.output_tokens))
+    parts.push(j_field_u64("cache_read_tokens", usage.cache_read_tokens))
+    parts.push(j_field_u64("cache_write_tokens", usage.cache_write_tokens))
+    parts.push(j_field_u64("total_tokens", usage.total_tokens))
+    parts.push(j_field_raw("cost", j_object(cost_parts)))
+    j_object(parts)
+}
+
+priv fn decode_usage(value: std.json.Value) -> agent_core.Usage {
+    let usage = agent_core.Usage.zero()
+    usage.input_tokens = v_u64(value, "input_tokens") ?? 0
+    usage.output_tokens = v_u64(value, "output_tokens") ?? 0
+    usage.cache_read_tokens = v_u64(value, "cache_read_tokens") ?? 0
+    usage.cache_write_tokens = v_u64(value, "cache_write_tokens") ?? 0
+    usage.total_tokens = v_u64(value, "total_tokens") ?? 0
+    match v_get(value, "cost") {
+        .Some(cost_value) => {
+            let cost = agent_core.Cost.zero()
+            match cost_value.get_view("input") {
+                .Some(field) => cost.input = field.as_f64() ?? 0.0,
+                .None => (),
+            }
+            match cost_value.get_view("output") {
+                .Some(field) => cost.output = field.as_f64() ?? 0.0,
+                .None => (),
+            }
+            match cost_value.get_view("cache_read") {
+                .Some(field) => cost.cache_read = field.as_f64() ?? 0.0,
+                .None => (),
+            }
+            match cost_value.get_view("cache_write") {
+                .Some(field) => cost.cache_write = field.as_f64() ?? 0.0,
+                .None => (),
+            }
+            match cost_value.get_view("total") {
+                .Some(field) => cost.total = field.as_f64() ?? 0.0,
+                .None => (),
+            }
+            usage.cost = cost
+        },
+        .None => (),
+    }
+    usage
+}
+
+priv fn stop_reason_name(reason: agent_core.StopReason) -> str {
+    match reason {
+        .Pending => "pending",
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "tool_use",
+        .Error => "error",
+        .Aborted => "aborted",
+    }
+}
+
+priv fn stop_reason_from_name(name: str) -> agent_core.StopReason {
+    match name {
+        "pending" => .Pending,
+        "stop" => .Stop,
+        "length" => .Length,
+        "tool_use" => .ToolUse,
+        "aborted" => .Aborted,
+        _ => .Error,
+    }
+}
+
+/// Encodes an `agent_core.AgentMessage` preserving content blocks, tool
+/// results, usage, stop reason, durations, and error fields.
+pub fn agent_message_to_json(message: agent_core.AgentMessage) -> str {
+    match message {
+        .System(m) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "system"))
+            parts.push(j_field_str("content", m.content))
+            parts.push(j_field_u64("timestamp_ms", m.timestamp_ms))
+            j_object(parts)
+        },
+        .User(m) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "user"))
+            parts.push(j_field_raw("content", j_contents(m.content)))
+            parts.push(j_field_u64("timestamp_ms", m.timestamp_ms))
+            j_object(parts)
+        },
+        .Assistant(m) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "assistant"))
+            parts.push(j_field_raw("content", j_contents(m.content)))
+            parts.push(j_field_str("stop_reason", stop_reason_name(m.stop_reason)))
+            parts.push(j_field_opt_str("error_message", m.error_message))
+            parts.push(j_field_raw("usage", j_usage(m.usage)))
+            parts.push(j_field_str("model", m.model))
+            parts.push(j_field_str("provider", m.provider))
+            parts.push(j_field_u64("timestamp_ms", m.timestamp_ms))
+            j_object(parts)
+        },
+        .ToolResult(m) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "tool_result"))
+            parts.push(j_field_str("tool_call_id", m.tool_call_id))
+            parts.push(j_field_str("tool_name", m.tool_name))
+            parts.push(j_field_raw("content", j_contents(m.content)))
+            parts.push(j_field_bool("is_error", m.is_error))
+            parts.push(j_field_u64("timestamp_ms", m.timestamp_ms))
+            parts.push(j_field_opt_u64("duration_ms", m.duration_ms))
+            j_object(parts)
+        },
+        .Custom { kind, content, timestamp_ms } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(j_field_str("type", "custom"))
+            parts.push(j_field_str("kind", kind))
+            parts.push(j_field_raw("content", j_contents(content)))
+            parts.push(j_field_u64("timestamp_ms", timestamp_ms))
+            j_object(parts)
+        },
+    }
+}
+
+pub fn agent_message_from_value(value: std.json.Value) -> Option<agent_core.AgentMessage> {
+    let kind = v_str(value, "type") ?? ""
+    match kind {
+        "system" => Option.Some(agent_core.AgentMessage.System(agent_core.SystemMessage {
+            content: v_str(value, "content") ?? "",
+            timestamp_ms: v_u64(value, "timestamp_ms") ?? 0,
+        })),
+        "user" => {
+            let .Some(raw_content) = v_get(value, "content") else { return Option.None }
+            let .Some(content) = decode_contents(raw_content) else { return Option.None }
+            Option.Some(agent_core.AgentMessage.User(agent_core.UserMessage {
+                content,
+                timestamp_ms: v_u64(value, "timestamp_ms") ?? 0,
+            }))
+        },
+        "assistant" => {
+            let .Some(raw_content) = v_get(value, "content") else { return Option.None }
+            let .Some(content) = decode_contents(raw_content) else { return Option.None }
+            let stop_reason = stop_reason_from_name(v_str(value, "stop_reason") ?? "error")
+            let usage = match v_get(value, "usage") {
+                .Some(usage_value) => decode_usage(usage_value),
+                .None => agent_core.Usage.zero(),
+            }
+            Option.Some(agent_core.AgentMessage.Assistant(agent_core.AssistantMessage {
+                content,
+                stop_reason,
+                error_message: v_str(value, "error_message"),
+                usage,
+                model: v_str(value, "model") ?? "",
+                provider: v_str(value, "provider") ?? "",
+                timestamp_ms: v_u64(value, "timestamp_ms") ?? 0,
+            }))
+        },
+        "tool_result" => {
+            let .Some(raw_content) = v_get(value, "content") else { return Option.None }
+            let .Some(content) = decode_contents(raw_content) else { return Option.None }
+            Option.Some(agent_core.AgentMessage.ToolResult(agent_core.ToolResultMessage {
+                tool_call_id: v_str(value, "tool_call_id") ?? "",
+                tool_name: v_str(value, "tool_name") ?? "",
+                content,
+                is_error: v_bool(value, "is_error") ?? false,
+                timestamp_ms: v_u64(value, "timestamp_ms") ?? 0,
+                duration_ms: v_u64(value, "duration_ms"),
+            }))
+        },
+        "custom" => {
+            let .Some(raw_content) = v_get(value, "content") else { return Option.None }
+            let .Some(content) = decode_contents(raw_content) else { return Option.None }
+            Option.Some(agent_core.AgentMessage.Custom {
+                kind: v_str(value, "kind") ?? "",
+                content,
+                timestamp_ms: v_u64(value, "timestamp_ms") ?? 0,
+            })
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn agent_message_from_json(text: str) -> Option<agent_core.AgentMessage> {
+    let .Some(value) = json_parse_value(text) else { return Option.None }
+    agent_message_from_value(value)
+}
+
+priv fn encode_messages(messages: Vec<agent_core.AgentMessage>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for message in messages {
+        parts.push(agent_message_to_json(message))
+    }
+    j_array(parts)
+}
+
+priv fn decode_messages(root: std.json.Value) -> Option<Vec<agent_core.AgentMessage>> {
+    let out: Vec<agent_core.AgentMessage> = Vec.new()
+    let .Some(value) = v_get(root, "messages") else { return Option.Some(out) }
+    if !value.is_array() {
+        return Option.None
+    }
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => {
+                match agent_message_from_value(item.to_owned()) {
+                    .Some(message) => out.push(message),
+                    .None => return Option.None,
+                }
+            },
+            .None => return Option.None,
+        }
+        i += 1
+    }
+    Option.Some(out)
+}
+
+pub fn session_to_json(session: Session) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_str("id", session.id))
+    parts.push(j_field_str("user_id", session.user_id))
+    parts.push(j_field_str("title", session.title))
+    parts.push(j_field_str("system_prompt", session.system_prompt))
+    parts.push(j_field_raw("messages", encode_messages(session.messages)))
+    parts.push(j_field_u64("created_at_ms", session.created_at_ms))
+    parts.push(j_field_u64("updated_at_ms", session.updated_at_ms))
+    j_object(parts)
+}
+
+pub fn session_from_json(text: str) -> Option<Session> {
+    let .Some(root) = json_parse_value(text) else { return Option.None }
+    let id = v_str(root, "id") ?? ""
+    if id.is_empty() {
+        return Option.None
+    }
+    let .Some(messages) = decode_messages(root) else { return Option.None }
+    Option.Some(Session {
+        id,
+        user_id: v_str(root, "user_id") ?? "",
+        title: v_str(root, "title") ?? "",
+        system_prompt: v_str(root, "system_prompt") ?? "",
+        messages,
+        created_at_ms: v_u64(root, "created_at_ms") ?? 0,
+        updated_at_ms: v_u64(root, "updated_at_ms") ?? 0,
+    })
+}
+
+pub fn run_to_json(run: SessionRun) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_str("id", run.id))
+    parts.push(j_field_str("session_id", run.session_id))
+    parts.push(j_field_str("status", run.status))
+    parts.push(j_field_u64("started_at_ms", run.started_at_ms))
+    parts.push(j_field_opt_u64("finished_at_ms", run.finished_at_ms))
+    parts.push(j_field_opt_str("error_message", run.error_message))
+    j_object(parts)
+}
+
+pub fn run_from_json(text: str) -> Option<SessionRun> {
+    let .Some(root) = json_parse_value(text) else { return Option.None }
+    let id = v_str(root, "id") ?? ""
+    if id.is_empty() {
+        return Option.None
+    }
+    Option.Some(SessionRun {
+        id,
+        session_id: v_str(root, "session_id") ?? "",
+        status: v_str(root, "status") ?? "",
+        started_at_ms: v_u64(root, "started_at_ms") ?? 0,
+        finished_at_ms: v_u64(root, "finished_at_ms"),
+        error_message: v_str(root, "error_message"),
+    })
+}

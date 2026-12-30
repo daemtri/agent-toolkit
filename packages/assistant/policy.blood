@@ -1,0 +1,99 @@
+namespace assistant
+
+/// Authorization decision for a tool name before execution.
+pub service ToolPolicy {
+    fn authorize(tool_name: str) -> bool;
+}
+
+pub layer ToolPolicy.AllowAll: ToolPolicy {
+    fn authorize(_tool_name: str) -> bool { true }
+}
+
+pub layer ToolPolicy.DenyAll: ToolPolicy {
+    fn authorize(_tool_name: str) -> bool { false }
+}
+
+pub layer ToolPolicy.AllowList(move allowed: Vec<str>): ToolPolicy {
+    fn authorize(tool_name: str) -> bool {
+        let i = 0u64
+        while i < allowed.len() {
+            if allowed[i] == tool_name {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+}
+
+/// Validates tool arguments against a JSON Schema string.
+pub fn validate_tool_arguments(schema_text: str, args_json: str) -> Vec<schema.SchemaError> {
+    schema.validate_text(schema_text, args_json)
+}
+
+pub struct AuditEvent {
+    pub actor: str,
+    pub session_id: str,
+    pub tool_name: str,
+    pub action: str,
+    pub allowed: bool,
+    pub detail: str,
+    pub timestamp_ms: u64,
+}
+
+pub fn AuditEvent.new(
+    move actor: str,
+    move session_id: str,
+    move tool_name: str,
+    move action: str,
+    allowed: bool,
+) -> AuditEvent {
+    AuditEvent {
+        actor,
+        session_id,
+        tool_name,
+        action,
+        allowed,
+        detail: "",
+        timestamp_ms: 0,
+    }
+}
+
+pub service AuditLog {
+    fn record(event: AuditEvent);
+    fn events() -> Vec<AuditEvent>;
+    fn len() -> u64;
+    fn clear();
+}
+
+priv fn audit_log_state_new() -> std.sync.Mutex<Vec<AuditEvent>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+pub layer AuditLog.Memory: AuditLog {
+    let state: std.sync.Mutex<Vec<AuditEvent>> = audit_log_state_new()
+
+    fn record(event: AuditEvent) {
+        std.sync.Mutex.with<Vec<AuditEvent>, ()>(state, |mut events: Vec<AuditEvent>| {
+            events.push(event.clone())
+        })
+    }
+
+    fn events() -> Vec<AuditEvent> {
+        std.sync.Mutex.with<Vec<AuditEvent>, Vec<AuditEvent>>(state, |mut events: Vec<AuditEvent>| -> Vec<AuditEvent> {
+            events.clone()
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<Vec<AuditEvent>, u64>(state, |mut events: Vec<AuditEvent>| -> u64 {
+            events.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<AuditEvent>, ()>(state, |mut events: Vec<AuditEvent>| {
+            events.clear()
+        })
+    }
+}

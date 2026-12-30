@@ -1,0 +1,55 @@
+namespace assistant
+
+pub struct EventEnvelope {
+    pub agent_id: u64,
+    pub event: agent_core.AgentEvent,
+}
+
+/// Queue of agent lifecycle events for a web/SSE consumer to drain.
+pub shareable service EventQueue {
+    fn push(agent_id: u64, event: agent_core.AgentEvent);
+    fn drain() -> Vec<EventEnvelope>;
+    fn len() -> u64;
+    fn clear();
+}
+
+priv fn event_queue_state_new() -> std.sync.Mutex<Vec<EventEnvelope>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+pub layer EventQueue.Memory: EventQueue {
+    let state: std.sync.Mutex<Vec<EventEnvelope>> = event_queue_state_new()
+
+    fn push(agent_id: u64, event: agent_core.AgentEvent) {
+        std.sync.Mutex.with<Vec<EventEnvelope>, ()>(state, |mut events: Vec<EventEnvelope>| {
+            events.push(EventEnvelope { agent_id, event: event.clone() })
+        })
+    }
+
+    fn drain() -> Vec<EventEnvelope> {
+        std.sync.Mutex.with<Vec<EventEnvelope>, Vec<EventEnvelope>>(state, |mut events: Vec<EventEnvelope>| -> Vec<EventEnvelope> {
+            let out = events.clone()
+            events.clear()
+            out
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<Vec<EventEnvelope>, u64>(state, |mut events: Vec<EventEnvelope>| -> u64 {
+            events.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<EventEnvelope>, ()>(state, |mut events: Vec<EventEnvelope>| {
+            events.clear()
+        })
+    }
+}
+
+/// Forwards `agent_core.AgentEvents` into an `EventQueue`.
+pub layer AgentEvents.Forward: agent_core.AgentEvents needs { EventQueue } {
+    fn emit(agent_id: u64, event: agent_core.AgentEvent) fails { agent_core.AgentError } {
+        EventQueue.push(agent_id, event)
+    }
+}

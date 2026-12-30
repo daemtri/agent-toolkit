@@ -1,0 +1,298 @@
+namespace assistant
+
+test "tool arguments validate against schema" {
+    let tool_schema = "{\"type\":\"object\",\"required\":[\"path\"],\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}}}"
+    assert validate_tool_arguments(tool_schema, "{\"path\":\"/tmp/a\",\"limit\":2}").is_empty()
+    let missing = validate_tool_arguments(tool_schema, "{\"limit\":2}")
+    assert missing.len() == 1
+    assert missing[0].keyword == "required"
+    assert missing[0].path == "/path"
+    let extra = validate_tool_arguments(tool_schema, "{\"path\":\"/tmp/a\",\"other\":true}")
+    assert extra.len() == 1
+    assert extra[0].keyword == "additionalProperties"
+}
+
+test "skills compose prompts and filter tools" {
+    let skill = Skill.new("inventory", "Inspect inventory", "Use the read tool before proposing changes.")
+    assert Skill.allows_tool(skill, "read_file")
+    let filtered_all = Skill.filter_tools(skill, Vec.new())
+    assert filtered_all.is_empty()
+
+    skill.allowed_tools.push("read_file")
+    skill.allowed_tools.push("search")
+    assert Skill.allows_tool(skill, "read_file")
+    assert Skill.allows_tool(skill, "search")
+    assert !Skill.allows_tool(skill, "delete_file")
+
+    let composed = Skill.apply_prompt(skill, "You are an admin assistant.")
+    assert composed.contains("You are an admin assistant.")
+    assert composed.contains("## Skill: inventory")
+    assert composed.contains("Use the read tool before proposing changes.")
+    let standalone = Skill.apply_prompt(skill, "")
+    assert standalone.contains("## Skill: inventory")
+
+    let tools: Vec<agent_core.ToolSpec> = Vec.new()
+    tools.push(agent_core.ToolSpec.new("read_file", "Read file", "Read a file"))
+    tools.push(agent_core.ToolSpec.new("delete_file", "Delete file", "Delete a file"))
+    tools.push(agent_core.ToolSpec.new("search", "Search", "Search records"))
+    let filtered = Skill.filter_tools(skill, tools)
+    assert filtered.len() == 2
+    assert filtered[0].name == "read_file"
+    assert filtered[1].name == "search"
+
+    let catalog_skills: Vec<Skill> = Vec.new()
+    catalog_skills.push(skill.clone())
+    catalog_skills.push(Skill.new("report", "Generate report", "Summarize data."))
+    provide { SkillCatalog.Static(move catalog_skills) } {
+        assert SkillCatalog.list().len() == 2
+        assert SkillCatalog.get("inventory") is .Some(_)
+        assert SkillCatalog.get("missing") is .None
+        let found = SkillCatalog.get("report") ?? Skill.new("", "", "")
+        assert found.instructions == "Summarize data."
+    }
+}
+
+test "tool policies allow and deny tools" {
+    provide { ToolPolicy.AllowAll } {
+        assert ToolPolicy.authorize("anything")
+    }
+    provide { ToolPolicy.DenyAll } {
+        assert !ToolPolicy.authorize("read_file")
+    }
+    let allowed_tools: Vec<str> = Vec.new()
+    allowed_tools.push("read_file")
+    allowed_tools.push("search")
+    provide { ToolPolicy.AllowList(move allowed_tools) } {
+        assert ToolPolicy.authorize("read_file")
+        assert ToolPolicy.authorize("search")
+        assert !ToolPolicy.authorize("delete_file")
+    }
+}
+
+test "audit log records queries and clears events" {
+    provide { AuditLog.Memory } {
+        assert AuditLog.len() == 0
+        let event = AuditEvent.new("user-1", "session-1", "delete_file", "tool_call", false)
+        event.detail = "requires approval"
+        AuditLog.record(event)
+        assert AuditLog.len() == 1
+        let events = AuditLog.events()
+        assert events[0].actor == "user-1"
+        assert events[0].session_id == "session-1"
+        assert events[0].tool_name == "delete_file"
+        assert events[0].action == "tool_call"
+        assert !events[0].allowed
+        assert events[0].detail == "requires approval"
+        AuditLog.clear()
+        assert AuditLog.len() == 0
+    }
+}
+
+test "agent events forward into event queue" {
+    provide { EventQueue.Memory, AgentEvents.Forward } {
+        agent_core.AgentEvents.emit(7, agent_core.AgentEvent.AgentStart)?
+        agent_core.AgentEvents.emit(7, agent_core.AgentEvent.TurnStart)?
+        assert EventQueue.len() == 2
+        let drained = EventQueue.drain()
+        assert drained.len() == 2
+        assert drained[0].agent_id == 7
+        assert drained[0].event is .AgentStart
+        assert drained[1].event is .TurnStart
+        assert EventQueue.len() == 0
+        EventQueue.push(3, agent_core.AgentEvent.AgentStart)
+        assert EventQueue.len() == 1
+        EventQueue.clear()
+        assert EventQueue.len() == 0
+    }
+}
+
+test "session store saves loads appends and lists" {
+    provide { SessionStore.Memory } {
+        let session = Session.new("session-1", "user-1")
+        session.title = "Admin session"
+        session.system_prompt = "Be concise."
+        session.created_at_ms = 100
+        session.updated_at_ms = 100
+        SessionStore.save_session(session)
+
+        let loaded = SessionStore.load_session("session-1") ?? Session.new("", "")
+        assert loaded.id == "session-1"
+        assert loaded.user_id == "user-1"
+        assert loaded.title == "Admin session"
+        assert loaded.system_prompt == "Be concise."
+        assert loaded.messages.is_empty()
+        assert SessionStore.load_session("missing") is .None
+
+        let blocks: Vec<agent_core.Content> = Vec.new()
+        blocks.push(agent_core.Content.Text { text: "hello" })
+        let message = agent_core.AgentMessage.User(agent_core.UserMessage { content: blocks, timestamp_ms: 101 })
+        assert SessionStore.append_message("session-1", message)
+        assert !SessionStore.append_message("missing", message.clone())
+        let appended = SessionStore.load_session("session-1") ?? Session.new("", "")
+        assert appended.messages.len() == 1
+        assert appended.messages[0] is .User(_)
+
+        let other = Session.new("session-2", "user-2")
+        SessionStore.save_session(other)
+        assert SessionStore.list_sessions("user-1").len() == 1
+        assert SessionStore.list_sessions("user-2").len() == 1
+        assert SessionStore.list_sessions("nobody").len() == 0
+
+        let run = SessionRun.new("run-1", "session-1", 200)
+        run.status = "completed"
+        run.finished_at_ms = .Some(250)
+        SessionStore.save_run(run)
+        let loaded_run = SessionStore.load_run("run-1") ?? SessionRun.new("", "", 0)
+        assert loaded_run.status == "completed"
+        assert (loaded_run.finished_at_ms ?? 0) == 250
+        assert SessionStore.list_runs("session-1").len() == 1
+        assert SessionStore.list_runs("session-2").len() == 0
+
+        assert SessionStore.delete_session("session-1")
+        assert !SessionStore.delete_session("session-1")
+        assert SessionStore.load_session("session-1") is .None
+    }
+}
+
+test "session and run json codecs preserve messages and error fields" {
+    let usage = agent_core.Usage.zero()
+    usage.input_tokens = 10
+    usage.output_tokens = 5
+    usage.cache_read_tokens = 2
+    usage.cache_write_tokens = 3
+    usage.total_tokens = 20
+    usage.cost.input = 0.25
+    usage.cost.output = 0.75
+    usage.cost.cache_read = 0.1
+    usage.cost.cache_write = 0.2
+    usage.cost.total = 1.3
+
+    let messages: Vec<agent_core.AgentMessage> = Vec.new()
+    messages.push(agent_core.AgentMessage.System(agent_core.SystemMessage { content: "system prompt", timestamp_ms: 1 }))
+
+    let user_blocks: Vec<agent_core.Content> = Vec.new()
+    user_blocks.push(agent_core.Content.Text { text: "hello" })
+    user_blocks.push(agent_core.Content.Image { data: "aW1n", mime_type: "image/png" })
+    messages.push(agent_core.AgentMessage.User(agent_core.UserMessage { content: user_blocks, timestamp_ms: 2 }))
+
+    let assistant_blocks: Vec<agent_core.Content> = Vec.new()
+    assistant_blocks.push(agent_core.Content.Thinking { text: "reasoning", signature: .Some("sig-1") })
+    assistant_blocks.push(agent_core.Content.ToolCall {
+        call: agent_core.ToolCall { id: "call-1", name: "read_file", arguments_json: "{\"path\":\"/a\"}" },
+    })
+    messages.push(agent_core.AgentMessage.Assistant(agent_core.AssistantMessage {
+        content: assistant_blocks,
+        stop_reason: .ToolUse,
+        error_message: .Some("partial failure"),
+        usage,
+        model: "model-x",
+        provider: "provider-y",
+        timestamp_ms: 3,
+    }))
+
+    let tool_blocks: Vec<agent_core.Content> = Vec.new()
+    tool_blocks.push(agent_core.Content.Text { text: "tool output" })
+    messages.push(agent_core.AgentMessage.ToolResult(agent_core.ToolResultMessage {
+        tool_call_id: "call-1",
+        tool_name: "read_file",
+        content: tool_blocks,
+        is_error: true,
+        timestamp_ms: 4,
+        duration_ms: .Some(42),
+    }))
+
+    let custom_blocks: Vec<agent_core.Content> = Vec.new()
+    custom_blocks.push(agent_core.Content.Text { text: "notice" })
+    messages.push(agent_core.AgentMessage.Custom { kind: "audit", content: custom_blocks, timestamp_ms: 5 })
+
+    let session = Session.new("session-json", "user-json")
+    session.title = "JSON session"
+    session.system_prompt = "system prompt"
+    session.created_at_ms = 10
+    session.updated_at_ms = 20
+    for message in messages {
+        session.messages.push(message.clone())
+    }
+
+    let encoded = session_to_json(session)
+    let decoded = session_from_json(encoded) ?? Session.new("", "")
+    assert decoded.id == "session-json"
+    assert decoded.user_id == "user-json"
+    assert decoded.title == "JSON session"
+    assert decoded.system_prompt == "system prompt"
+    assert decoded.created_at_ms == 10
+    assert decoded.updated_at_ms == 20
+    assert decoded.messages.len() == 5
+    assert decoded.messages[0] is .System(_)
+    assert decoded.messages[1] is .User(_)
+    match decoded.messages[1] {
+        .User(m) => {
+            assert m.content.len() == 2
+            assert m.content[1] is .Image { .. }
+        },
+        _ => fail agent_core.AgentError.new("expected user message"),
+    }
+    match decoded.messages[2] {
+        .Assistant(m) => {
+            assert m.stop_reason == .ToolUse
+            assert (m.error_message ?? "") == "partial failure"
+            assert m.usage.input_tokens == 10
+            assert m.usage.output_tokens == 5
+            assert m.usage.cost.total == 1.3
+            assert m.model == "model-x"
+            assert m.provider == "provider-y"
+            assert m.content.len() == 2
+            match m.content[0] {
+                .Thinking { text, signature } => {
+                    assert text == "reasoning"
+                    assert (signature ?? "") == "sig-1"
+                },
+                _ => fail agent_core.AgentError.new("expected thinking block"),
+            }
+            match m.content[1] {
+                .ToolCall { call } => {
+                    assert call.id == "call-1"
+                    assert call.name == "read_file"
+                    assert call.arguments_json == "{\"path\":\"/a\"}"
+                },
+                _ => fail agent_core.AgentError.new("expected tool call block"),
+            }
+        },
+        _ => fail agent_core.AgentError.new("expected assistant message"),
+    }
+    match decoded.messages[3] {
+        .ToolResult(m) => {
+            assert m.tool_call_id == "call-1"
+            assert m.tool_name == "read_file"
+            assert m.is_error
+            assert (m.duration_ms ?? 0) == 42
+            assert m.content.len() == 1
+        },
+        _ => fail agent_core.AgentError.new("expected tool result message"),
+    }
+    match decoded.messages[4] {
+        .Custom { kind, content, timestamp_ms } => {
+            assert kind == "audit"
+            assert timestamp_ms == 5
+            assert content.len() == 1
+        },
+        _ => fail agent_core.AgentError.new("expected custom message"),
+    }
+
+    let run = SessionRun.new("run-json", "session-json", 30)
+    run.status = "failed"
+    run.finished_at_ms = .Some(55)
+    run.error_message = .Some("quota exceeded")
+    let run_encoded = run_to_json(run)
+    let run_decoded = run_from_json(run_encoded) ?? SessionRun.new("", "", 0)
+    assert run_decoded.id == "run-json"
+    assert run_decoded.session_id == "session-json"
+    assert run_decoded.status == "failed"
+    assert run_decoded.started_at_ms == 30
+    assert (run_decoded.finished_at_ms ?? 0) == 55
+    assert (run_decoded.error_message ?? "") == "quota exceeded"
+
+    assert session_from_json("not json") is .None
+    assert run_from_json("{}") is .None
+    assert agent_message_from_json("{\"type\":\"unknown\"}") is .None
+}

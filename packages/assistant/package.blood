@@ -1,0 +1,8 @@
+Package {
+    name: "assistant"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "agent_core" }
+        Dep { name: "schema" }
+    ]
+}
