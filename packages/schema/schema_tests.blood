@@ -1,0 +1,73 @@
+namespace schema
+
+priv fn find_path(errors: Vec<SchemaError>, path: str) -> bool {
+    let i = 0u64
+    while i < errors.len() {
+        if errors[i].path == path {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn count_keyword(errors: Vec<SchemaError>, keyword: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < errors.len() {
+        if errors[i].keyword == keyword {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+test "schema validates object properties and nested paths" {
+    let text = "{\"type\":\"object\",\"required\":[\"name\",\"count\"],\"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":2},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}},\"profile\":{\"type\":\"object\",\"required\":[\"email\"],\"properties\":{\"email\":{\"type\":\"string\"}}}}}"
+    let valid = "{\"name\":\"ok\",\"count\":3,\"tags\":[\"a\"],\"profile\":{\"email\":\"a@b\"}}"
+    assert validate_text(text, valid).is_empty()
+
+    let missing = "{\"name\":\"ok\"}"
+    let errors = validate_text(text, missing)
+    assert errors.len() == 1
+    assert errors[0].keyword == "required"
+    assert errors[0].path == "/count"
+
+    let extra = "{\"name\":\"ok\",\"count\":3,\"extra\":true}"
+    let extra_errors = validate_text(text, extra)
+    assert extra_errors.len() == 1
+    assert extra_errors[0].keyword == "additionalProperties"
+    assert extra_errors[0].path == "/extra"
+
+    let bad_nested = "{\"name\":\"x\",\"count\":99,\"tags\":[\"c\"],\"profile\":{}}"
+    let nested_errors = validate_text(text, bad_nested)
+    assert nested_errors.len() == 4
+    assert find_path(nested_errors, "/name")
+    assert find_path(nested_errors, "/count")
+    assert find_path(nested_errors, "/profile/email")
+    assert find_path(nested_errors, "/tags/0")
+}
+
+test "schema validates enum, anyOf, arrays, types and invalid JSON" {
+    let text = "{\"type\":\"object\",\"properties\":{\"mode\":{\"enum\":[\"fast\",\"safe\"]},\"choice\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]},\"list\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":2,\"items\":{\"type\":\"integer\"}},\"active\":{\"type\":\"boolean\"},\"ratio\":{\"type\":\"number\"}}}"
+    let valid = "{\"mode\":\"fast\",\"choice\":3,\"list\":[1,2],\"active\":true,\"ratio\":1.5}"
+    assert validate_text(text, valid).is_empty()
+
+    let invalid = "{\"mode\":\"other\",\"choice\":true,\"list\":[],\"active\":\"yes\",\"ratio\":\"no\"}"
+    let errors = validate_text(text, invalid)
+    assert find_path(errors, "/mode")
+    assert find_path(errors, "/choice")
+    assert find_path(errors, "/list")
+    assert find_path(errors, "/active")
+    assert find_path(errors, "/ratio")
+    assert count_keyword(errors, "type") == 2
+
+    let bad_schema = validate_text("not json", "{}")
+    assert bad_schema.len() == 1
+    assert bad_schema[0].keyword == "schema"
+
+    let bad_value = validate_text("{\"type\":\"object\"}", "not json")
+    assert bad_value.len() == 1
+    assert bad_value[0].keyword == "json"
+}

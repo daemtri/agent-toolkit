@@ -1,0 +1,4 @@
+Package {
+    name: "schema"
+    version: "0.1.0"
+}

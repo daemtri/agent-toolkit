@@ -1,0 +1,300 @@
+namespace schema
+
+pub struct SchemaError {
+    pub path: str,
+    pub keyword: str,
+    pub message: str,
+}
+
+fn err(move path: str, move keyword: str, move message: str) -> SchemaError {
+    SchemaError { path, keyword, message }
+}
+
+fn type_matches(type_name: str, value: std.json.Value) -> bool {
+    match type_name {
+        "null" => value.is_null(),
+        "boolean" => value.is_bool(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64() is .Some(_),
+        "string" => value.is_str(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    }
+}
+
+fn object_pairs(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    match value {
+        .Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                out.push((keys.get(i).clone(), values.get(i).clone()))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn array_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        if value.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+        i += 1
+    }
+    out
+}
+
+fn validate_inner(
+    schema_value: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    mut out: Vec<SchemaError>,
+) {
+    if schema_value.is_bool() {
+        match schema_value.as_bool() {
+            .Some(true) => (),
+            .Some(false) => out.push(err(path.clone(), "false", "schema forbids any value")),
+            .None => (),
+        }
+        return
+    }
+    if !schema_value.is_object() {
+        return
+    }
+
+    match schema_value.get_view("type") {
+        .Some(type_value) => {
+            match type_value.as_str() {
+                .Some(type_name) => {
+                    if !type_matches(type_name, value) {
+                        out.push(err(path.clone(), "type", "expected ${type_name}"))
+                        return
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match schema_value.get_view("enum") {
+        .Some(enum_value) => {
+            let items = array_items(enum_value.to_owned())
+            let encoded_value = std.json.Value.encode(value)
+            let found = false
+            let i = 0u64
+            while i < items.len() {
+                let item = items[i].clone()
+                if std.json.Value.encode(item) == encoded_value {
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                out.push(err(path.clone(), "enum", "value is not one of the allowed enum values"))
+            }
+        },
+        .None => (),
+    }
+
+    if value.is_str() {
+        let text = value.as_str() ?? ""
+        match schema_value.get_view("minLength") {
+            .Some(min_val) => {
+                if min_val.as_u64() is .Some(minimum) && text.len() < minimum {
+                    out.push(err(path.clone(), "minLength", "string is shorter than ${minimum}"))
+                }
+            },
+            .None => (),
+        }
+        match schema_value.get_view("maxLength") {
+            .Some(max_val) => {
+                if max_val.as_u64() is .Some(maximum) && text.len() > maximum {
+                    out.push(err(path.clone(), "maxLength", "string is longer than ${maximum}"))
+                }
+            },
+            .None => (),
+        }
+    }
+
+    if value.is_number() {
+        let number = value.as_f64() ?? 0.0
+        match schema_value.get_view("minimum") {
+            .Some(min_val) => {
+                if min_val.as_f64() is .Some(minimum) && number < minimum {
+                    out.push(err(path.clone(), "minimum", "number is below minimum"))
+                }
+            },
+            .None => (),
+        }
+        match schema_value.get_view("maximum") {
+            .Some(max_val) => {
+                if max_val.as_f64() is .Some(maximum) && number > maximum {
+                    out.push(err(path.clone(), "maximum", "number is above maximum"))
+                }
+            },
+            .None => (),
+        }
+    }
+
+    if value.is_object() {
+        let pairs = object_pairs(value)
+        let required: Vec<str> = match schema_value.get_view("required") {
+            .Some(req_value) => {
+                let names: Vec<str> = Vec.new()
+                let req_items = array_items(req_value.to_owned())
+                let r = 0u64
+                while r < req_items.len() {
+                    let item = req_items[r].clone()
+                    if item.as_str() is .Some(name) {
+                        names.push(name)
+                    }
+                    r += 1
+                }
+                names
+            },
+            .None => Vec.new(),
+        }
+        let r = 0u64
+        while r < required.len() {
+            let name = required[r].clone()
+            let present = false
+            let p = 0u64
+            while p < pairs.len() {
+                let pair = pairs[p].clone()
+                if pair.0 == name {
+                    present = true
+                }
+                p += 1
+            }
+            if !present {
+                out.push(err("${path}/${name}", "required", "missing required property"))
+            }
+            r += 1
+        }
+
+        let properties: Vec<(str, std.json.Value)> = match schema_value.get_view("properties") {
+            .Some(props_value) => object_pairs(props_value.to_owned()),
+            .None => Vec.new(),
+        }
+        let additional_allowed = match schema_value.get_view("additionalProperties") {
+            .Some(ap) => match ap.as_bool() {
+                .Some(flag) => flag,
+                .None => true,
+            },
+            .None => true,
+        }
+
+        let p = 0u64
+        while p < pairs.len() {
+            let pair = pairs[p].clone()
+            let property_schema: Option<std.json.Value> = .None
+            let q = 0u64
+            while q < properties.len() {
+                let property = properties[q].clone()
+                if property.0 == pair.0 {
+                    property_schema = .Some(property.1)
+                }
+                q += 1
+            }
+            match property_schema {
+                .Some(found_schema) => {
+                    validate_inner(found_schema, pair.1.clone(), "${path}/${pair.0}", mut out)
+                },
+                .None => {
+                    if !additional_allowed {
+                        out.push(err("${path}/${pair.0}", "additionalProperties", "unknown property"))
+                    }
+                },
+            }
+            p += 1
+        }
+    }
+
+    if value.is_array() {
+        let items = array_items(value)
+        match schema_value.get_view("minItems") {
+            .Some(min_val) => {
+                if min_val.as_u64() is .Some(minimum) && items.len() < minimum {
+                    out.push(err(path.clone(), "minItems", "array is shorter than ${minimum}"))
+                }
+            },
+            .None => (),
+        }
+        match schema_value.get_view("maxItems") {
+            .Some(max_val) => {
+                if max_val.as_u64() is .Some(maximum) && items.len() > maximum {
+                    out.push(err(path.clone(), "maxItems", "array is longer than ${maximum}"))
+                }
+            },
+            .None => (),
+        }
+        match schema_value.get_view("items") {
+            .Some(item_schema) => {
+                let item_schema_owned = item_schema.to_owned()
+                let i = 0u64
+                while i < items.len() {
+                    let item = items[i].clone()
+                    validate_inner(item_schema_owned.clone(), item, "${path}/${i}", mut out)
+                    i += 1
+                }
+            },
+            .None => (),
+        }
+    }
+
+    match schema_value.get_view("anyOf") {
+        .Some(any_value) => {
+            let options = array_items(any_value.to_owned())
+            let matched = false
+            let i = 0u64
+            while i < options.len() {
+                let option = options[i].clone()
+                let local: Vec<SchemaError> = Vec.new()
+                validate_inner(option, value.clone(), path.clone(), mut local)
+                if local.is_empty() {
+                    matched = true
+                }
+                i += 1
+            }
+            if !matched {
+                out.push(err(path.clone(), "anyOf", "value does not match any schema"))
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn validate(schema_value: std.json.Value, value: std.json.Value) -> Vec<SchemaError> {
+    let out: Vec<SchemaError> = Vec.new()
+    validate_inner(schema_value, value, "", mut out)
+    out
+}
+
+pub fn validate_text(schema_text: str, value_json: str) -> Vec<SchemaError> {
+    let out: Vec<SchemaError> = Vec.new()
+    let parsed_schema = try std.json.Value.parse(schema_text)
+    let schema_value = match parsed_schema {
+        .Ok(value) => value,
+        .Err(_) => {
+            out.push(err("", "schema", "schema is not valid JSON"))
+            return out
+        },
+    }
+    let parsed_value = try std.json.Value.parse(value_json)
+    let value = match parsed_value {
+        .Ok(value) => value,
+        .Err(_) => {
+            out.push(err("", "json", "value is not valid JSON"))
+            return out
+        },
+    }
+    validate(schema_value, value)
+}
