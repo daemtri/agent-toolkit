@@ -1,0 +1,150 @@
+namespace evals
+
+test "eval runner passes text output case" {
+    let case = EvalCase.new("text-pass", "What is the answer?", "The answer is 42.")
+    case.system_prompt = "Be concise."
+    let model = case.model.clone()
+
+    let scripts: Vec<agent_core.ModelScript> = Vec.new()
+    scripts.push(agent_core.ModelScript.text("The answer is 42.", model.clone()))
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+
+    provide {
+        agent_core.Model.Scripted(move scripts),
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let result = run_eval(case)
+        assert result.name == "text-pass"
+        assert result.passed
+        assert result.actual_text == "The answer is 42."
+        assert result.actual_tools.is_empty()
+        assert result.error_message is .None
+        assert result.message_count == 3
+
+        let requests = agent_core.ModelProbe.requests()
+        assert requests.len() == 1
+        assert requests[0].messages[0] is .System(_)
+    }
+}
+
+test "eval runner passes tool call case" {
+    let case = EvalCase.new("tool-pass", "Look up the value", "Value: 42")
+    let model = case.model.clone()
+    let tool_spec = agent_core.ToolSpec.new("lookup", "Lookup", "Look up a value")
+    case.tool_specs.push(tool_spec.clone())
+    case.expected_tools.push("lookup")
+
+    let call = agent_core.ToolCall { id: "call-1", name: "lookup", arguments_json: "{\"q\":\"x\"}" }
+    let calls: Vec<agent_core.ToolCall> = Vec.new()
+    calls.push(call)
+    let scripts: Vec<agent_core.ModelScript> = Vec.new()
+    scripts.push(agent_core.ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(agent_core.ModelScript.text("Value: 42", model.clone()))
+
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    tool_specs.push(tool_spec)
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+    tool_scripts.push(agent_core.ToolScript.ok("call-1", agent_core.ToolResult.text("42")))
+
+    provide {
+        agent_core.Model.Scripted(move scripts),
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let result = run_eval(case)
+        assert result.passed
+        assert result.actual_text == "Value: 42"
+        assert result.actual_tools.len() == 1
+        assert result.actual_tools[0] == "lookup"
+        assert agent_core.ToolProbe.calls().len() == 1
+        assert agent_core.ModelProbe.open_count() == 2
+    }
+}
+
+test "eval runner reports text tool and runtime failures" {
+    let case = EvalCase.new("text-fail", "Greet me", "expected greeting")
+    let model = case.model.clone()
+    let scripts: Vec<agent_core.ModelScript> = Vec.new()
+    scripts.push(agent_core.ModelScript.text("different", model.clone()))
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide {
+        agent_core.Model.Scripted(move scripts),
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let result = run_eval(case)
+        assert !result.passed
+        assert result.actual_text == "different"
+        assert (result.error_message ?? "").contains("output mismatch")
+    }
+
+    let tool_case = EvalCase.new("tool-fail", "Run something", "done")
+    let model2 = tool_case.model.clone()
+    tool_case.expected_tools.push("lookup")
+    let scripts2: Vec<agent_core.ModelScript> = Vec.new()
+    scripts2.push(agent_core.ModelScript.text("done", model2.clone()))
+    let tool_specs2: Vec<agent_core.ToolSpec> = Vec.new()
+    let tool_scripts2: Vec<agent_core.ToolScript> = Vec.new()
+    provide {
+        agent_core.Model.Scripted(move scripts2),
+        agent_core.ToolRuntime.Scripted(move tool_specs2, move tool_scripts2),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let result = run_eval(tool_case)
+        assert !result.passed
+        assert result.actual_tools.is_empty()
+        assert (result.error_message ?? "").contains("tool call mismatch")
+    }
+
+    let error_case = EvalCase.new("runtime-fail", "Will fail", "")
+    let model3 = error_case.model.clone()
+    let failed_message = agent_core.ModelScript.text("", model3.clone()).message
+    failed_message.stop_reason = .Error
+    failed_message.error_message = .Some("provider unavailable")
+    let scripts3: Vec<agent_core.ModelScript> = Vec.new()
+    scripts3.push(agent_core.ModelScript { deltas: Vec.new(), message: failed_message })
+    let tool_specs3: Vec<agent_core.ToolSpec> = Vec.new()
+    let tool_scripts3: Vec<agent_core.ToolScript> = Vec.new()
+    provide {
+        agent_core.Model.Scripted(move scripts3),
+        agent_core.ToolRuntime.Scripted(move tool_specs3, move tool_scripts3),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let result = run_eval(error_case)
+        assert !result.passed
+        assert (result.error_message ?? "") == "provider unavailable"
+    }
+}

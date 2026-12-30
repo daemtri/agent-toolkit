@@ -1,0 +1,173 @@
+namespace evals
+
+pub struct EvalCase {
+    pub name: str,
+    pub prompt: str,
+    pub system_prompt: str,
+    pub expected_text: str,
+    pub expected_tools: Vec<str>,
+    pub model: agent_core.ModelSpec,
+    pub tool_specs: Vec<agent_core.ToolSpec>,
+}
+
+pub fn EvalCase.new(move name: str, move prompt: str, move expected_text: str) -> EvalCase {
+    EvalCase {
+        name,
+        prompt,
+        system_prompt: "",
+        expected_text,
+        expected_tools: Vec.new(),
+        model: agent_core.ModelSpec.new("eval-model", "test"),
+        tool_specs: Vec.new(),
+    }
+}
+
+pub struct EvalResult {
+    pub name: str,
+    pub passed: bool,
+    pub actual_text: str,
+    pub actual_tools: Vec<str>,
+    pub error_message: Option<str>,
+    pub message_count: u64,
+}
+
+priv fn content_text_of(content: Vec<agent_core.Content>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < content.len() {
+        match content[i] {
+            .Text { text } => {
+                if !out.is_empty() {
+                    out.push("\n")
+                }
+                out.push(text.clone())
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn assistant_text(message: agent_core.AgentMessage) -> str {
+    match message {
+        .Assistant(m) => content_text_of(m.content),
+        _ => "",
+    }
+}
+
+priv fn last_assistant_text(messages: Vec<agent_core.AgentMessage>) -> str {
+    let text = ""
+    let i = 0u64
+    while i < messages.len() {
+        match messages[i].clone() {
+            .Assistant(m) => {
+                text = content_text_of(m.content)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    text
+}
+
+priv fn assistant_tool_names(messages: Vec<agent_core.AgentMessage>) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < messages.len() {
+        match messages[i].clone() {
+            .Assistant(m) => {
+                let j = 0u64
+                while j < m.content.len() {
+                    match m.content[j] {
+                        .ToolCall { call } => names.push(call.name.clone()),
+                        _ => (),
+                    }
+                    j += 1
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    names
+}
+
+priv fn same_tools(actual: Vec<str>, expected: Vec<str>) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    let i = 0u64
+    while i < actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Runs one deterministic eval case against ambient `agent_core` effect layers
+/// (normally `Model.Scripted` + `ToolRuntime.Scripted`) and compares the final
+/// assistant text and ordered tool-call names with the case expectations.
+pub fn run_eval(case: EvalCase) -> EvalResult
+needs {
+    agent_core.Model,
+    agent_core.ToolRuntime,
+    agent_core.AgentEvents,
+    agent_core.ContextPolicy,
+    agent_core.AgentHooks,
+    agent_core.AgentQueues,
+    agent_core.AgentCancel,
+    std.tasks.Tasks,
+    std.sys.Clock,
+} {
+    let config = agent_core.AgentConfig.new(case.model.clone())
+    if !case.system_prompt.is_empty() {
+        config.system_prompt = .Some(case.system_prompt.clone())
+    }
+    config.tools = .Some(case.tool_specs.clone())
+    let agent = agent_core.Agent.new(move config)
+    let run = try agent_core.Agent.prompt_text(mut agent, case.prompt.clone())
+    match run {
+        .Err(error) => {
+            return EvalResult {
+                name: case.name.clone(),
+                passed: false,
+                actual_text: "",
+                actual_tools: Vec.new(),
+                error_message: .Some(error.message),
+                message_count: agent.state.messages.len(),
+            }
+        },
+        .Ok(_) => (),
+    }
+
+    let messages = agent.state.messages.clone()
+    let actual_text = last_assistant_text(messages.clone())
+    let actual_tools = assistant_tool_names(messages)
+    let text_ok = actual_text == case.expected_text
+    let tools_ok = same_tools(actual_tools.clone(), case.expected_tools.clone())
+
+    let error_message: Option<str> = match move agent.state.error_message {
+        .Some(message) => .Some(message.clone()),
+        .None => {
+            if !text_ok {
+                .Some("output mismatch: expected `${case.expected_text}` but got `${actual_text}`")
+            } else if !tools_ok {
+                .Some("tool call mismatch")
+            } else {
+                .None
+            }
+        },
+    }
+    let passed = error_message is .None && text_ok && tools_ok
+    EvalResult {
+        name: case.name.clone(),
+        passed,
+        actual_text,
+        actual_tools,
+        error_message,
+        message_count: agent.state.messages.len(),
+    }
+}
