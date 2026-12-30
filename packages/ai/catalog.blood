@@ -1,0 +1,104 @@
+namespace ai
+
+pub fn api_from_name(name: str) -> Option<Api> {
+    match name {
+        "openai-completions" => .Some(.OpenAiCompletions),
+        "openai-responses" => .Some(.OpenAiResponses),
+        "anthropic-messages" => .Some(.AnthropicMessages),
+        "google-generative" => .Some(.GoogleGenerative),
+        "azure-openai-responses" => .Some(.AzureOpenAiResponses),
+        "faux" => .Some(.Faux),
+        _ => .None,
+    }
+}
+
+pub fn api_name(api: Api) -> str {
+    match api {
+        .OpenAiCompletions => "openai-completions",
+        .OpenAiResponses => "openai-responses",
+        .AnthropicMessages => "anthropic-messages",
+        .GoogleGenerative => "google-generative",
+        .AzureOpenAiResponses => "azure-openai-responses",
+        .Faux => "faux",
+    }
+}
+
+priv fn catalog_parse_model(provider: str, value: std.json.Value) -> Model fails { AiError } {
+    let id = json_field_str(value, "id") ?? ""
+    if id.is_empty() {
+        fail AiError.new("model catalog entry is missing id")
+    }
+    let api_text = json_field_str(value, "api") ?? "openai-completions"
+    let .Some(api) = api_from_name(api_text) else {
+        fail AiError.new("unknown model api: ${api_text}")
+    }
+    let model = Model.new(provider.clone(), id, api)
+    model.name = json_field_str(value, "name") ?? model.id.clone()
+    model.base_url = json_field_str(value, "base_url") ?? ""
+    model.reasoning = json_field_bool(value, "reasoning") ?? false
+    model.context_window = json_field_u64(value, "context_window") ?? 128_000
+    model.max_tokens = json_field_u64(value, "max_tokens") ?? 4096
+    model.input_cost_per_million = json_field_f64(value, "input_cost_per_million") ?? 0.0
+    model.output_cost_per_million = json_field_f64(value, "output_cost_per_million") ?? 0.0
+    model.cache_read_cost_per_million = json_field_f64(value, "cache_read_cost_per_million") ?? 0.0
+    model.cache_write_cost_per_million = json_field_f64(value, "cache_write_cost_per_million") ?? 0.0
+    model
+}
+
+priv fn catalog_parse_provider(value: std.json.Value) -> Provider fails { AiError } {
+    let name = json_field_str(value, "name") ?? ""
+    if name.is_empty() {
+        fail AiError.new("provider catalog entry is missing name")
+    }
+    let models: Vec<Model> = Vec.new()
+    let .Some(model_values) = json_get(value, "models") else {
+        fail AiError.new("provider ${name} is missing models")
+    }
+    let i = 0u64
+    let more = true
+    while more {
+        match json_at(model_values, i) {
+            .Some(model_value) => {
+                models.push(catalog_parse_model(name.clone(), model_value)?)
+                i += 1
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    Provider.new(name, move models)
+}
+
+/// Parses a JSON model catalog:
+/// `{ "providers": [ { "name": ..., "models": [ { "id": ..., "api": ... } ] } ] }`.
+pub fn models_from_json(text: str) -> Models fails { AiError } {
+    let .Some(root) = json_parse(text) else {
+        fail AiError.new("model catalog is not valid JSON")
+    }
+    let .Some(provider_values) = json_get(root, "providers") else {
+        fail AiError.new("model catalog is missing providers")
+    }
+    let models = create_models()
+    let i = 0u64
+    let more = true
+    while more {
+        match json_at(provider_values, i) {
+            .Some(provider_value) => {
+                models.add_provider(catalog_parse_provider(provider_value)?)
+                i += 1
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    models
+}
+
+/// Uses a parsed/constructed `Models` registry as the agent_core bridge catalog.
+pub layer ModelCatalog.Dynamic(move catalog: Models): ModelCatalog {
+    fn resolve(provider: str, id: str) -> Option<Model> {
+        catalog.get_model(provider, id)
+    }
+}

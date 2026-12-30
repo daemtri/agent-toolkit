@@ -65,6 +65,13 @@ pub fn json_field_bool(value: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
+pub fn json_field_f64(value: std.json.Value, key: str) -> Option<f64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_f64(),
+        .None => .None,
+    }
+}
+
 pub fn json_quote(text: str) -> str {
     std.json.encode<str>(text)
 }

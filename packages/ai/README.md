@@ -22,7 +22,10 @@ Included:
   `code_challenge`, `exchange_oauth_code`, `refresh_oauth_token`, and
   `credential_from_oauth` (authorization-code flow; browser/device-code UX is
   handled by the host app)
-- `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` for custom base URLs
+- `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` /
+  `ModelCatalog.Dynamic(models)` for custom base URLs and model discovery
+- `models_from_json(text)` catalog parser (providers/models/base URL/costs) and
+  `api_from_name` / `api_name` mappings
 - `FauxProvider.Echo` and `FauxProvider.Scripted`
 - Request mapping for `temperature`, `max_tokens`, headers/metadata, reasoning
   effort/thinking budgets, and base64 image content

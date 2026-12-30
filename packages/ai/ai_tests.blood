@@ -703,3 +703,33 @@ test "oauth refresh keeps prior refresh token when response omits it" {
         }
     }
 }
+test "model catalog parses json and feeds dynamic model catalog" {
+    let text = "{\"providers\":[{\"name\":\"custom\",\"models\":[{\"id\":\"local-chat\",\"name\":\"Local Chat\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:1234/v1\",\"reasoning\":true,\"context_window\":32000,\"max_tokens\":2048,\"input_cost_per_million\":0.5,\"output_cost_per_million\":1.5}]}]}"
+    let models = models_from_json(text)?
+    match models.get_model("custom", "local-chat") {
+        .Some(model) => {
+            assert model.id == "local-chat"
+            assert model.name == "Local Chat"
+            assert model.api == .OpenAiCompletions
+            assert model.base_url == "http://127.0.0.1:1234/v1"
+            assert model.reasoning
+            assert model.context_window == 32000
+            assert model.max_tokens == 2048
+            assert model.input_cost_per_million == 0.5
+            assert model.output_cost_per_million == 1.5
+        },
+        .None => fail AiError.new("missing parsed catalog model"),
+    }
+    provide { ModelCatalog.Dynamic(move models) } {
+        assert ModelCatalog.resolve("custom", "local-chat") is .Some(_)
+        assert ModelCatalog.resolve("custom", "missing") is .None
+    }
+}
+
+test "model catalog rejects invalid json and unknown api" {
+    let invalid = try { let _ = models_from_json("not json")?; true } catch { AiError { .. } => false }
+    assert invalid == false
+    let bad_api = "{\"providers\":[{\"name\":\"bad\",\"models\":[{\"id\":\"m\",\"api\":\"unknown-api\"}]}]}"
+    let unknown = try { let _ = models_from_json(bad_api)?; true } catch { AiError { .. } => false }
+    assert unknown == false
+}
