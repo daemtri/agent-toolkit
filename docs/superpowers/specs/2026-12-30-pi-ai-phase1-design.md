@@ -5,7 +5,7 @@
 
 ## 目标
 
-- 统一模型/消息/工具/流式事件类型与 `PiError`
+- 统一模型/消息/工具/流式事件类型与 `AiError`
 - `Transport` / `Auth` / `FauxProvider` 效应与可替换 layer
 - 协议实现：`openai-completions`、`openai-responses`、`anthropic-messages`、`faux`
 - `Models` 注册表、常用 provider 静态目录、`stream_simple` / `complete_simple`
@@ -25,7 +25,7 @@
 
 ```
 packages/pi-ai/
-├── types.blood              PiError、Model、Context、Message、Content、Tool、Usage、事件
+├── types.blood              AiError、Model、Context、Message、Content、Tool、Usage、事件
 ├── services.blood           Transport、Auth、FauxProvider、探测服务
 ├── transport.blood          Transport.Faux + TransportProbe
 ├── transport_http.blood     Transport.Http（http.Client）
@@ -42,7 +42,7 @@ packages/pi-ai/
 
 ## 关键设计
 
-- `Transport.send(req: TransportRequest) -> TransportResponse fails PiError`：请求-响应效应；
+- `Transport.send(req: TransportRequest) -> TransportResponse fails AiError`：请求-响应效应；
   `Transport.Http` 用 `http.Client`，`Transport.Faux` 按队列回放（并记录请求供断言）
 - `Auth.api_key(provider: str) -> Option<str>`：`Auth.Static` / `Auth.Env`（读 `std.sys.Env`）
 - 协议层统一通过 `StreamAccumulator` 生成 `AssistantEvent` 序列和最终 `AssistantMessage`；

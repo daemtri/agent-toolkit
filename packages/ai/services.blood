@@ -3,11 +3,11 @@ namespace ai
 /// Synchronous transport boundary. `Transport.Faux` provides deterministic
 /// replies for tests; `Transport.Http` uses `pkg/http` for real requests.
 pub service Transport {
-    fn send(req: TransportRequest) -> TransportResponse fails { PiError };
+    fn send(req: TransportRequest) -> TransportResponse fails { AiError };
     /// Incremental SSE: calls `on_data` for every SSE `data` payload as it
     /// arrives; returning `false` stops reading. Non-2xx replies return the
     /// response body without invoking `on_data`.
-    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError };
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { AiError };
 }
 
 /// Provider API key resolution. Phase 1 supports static keys and environment

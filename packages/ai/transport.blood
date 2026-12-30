@@ -17,24 +17,24 @@ priv fn faux_transport_state_new(move responses: Vec<TransportResponse>) -> std.
 pub layer Transport.Faux(move responses: Vec<TransportResponse>): Transport, TransportProbe {
     let state: std.sync.Mutex<FauxTransportState> = faux_transport_state_new(move responses)
 
-    fn send(req: TransportRequest) -> TransportResponse fails { PiError } {
+    fn send(req: TransportRequest) -> TransportResponse fails { AiError } {
         let next = std.sync.Mutex.with<FauxTransportState, Option<TransportResponse>>(state, |mut st: FauxTransportState| -> Option<TransportResponse> {
             st.requests.push(req.clone())
             st.responses.try_remove(0)
         })
         let .Some(response) = next else {
-            fail PiError.new("faux transport has no remaining scripted responses")
+            fail AiError.new("faux transport has no remaining scripted responses")
         }
         response
     }
 
-    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError } {
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { AiError } {
         let next = std.sync.Mutex.with<FauxTransportState, Option<TransportResponse>>(state, |mut st: FauxTransportState| -> Option<TransportResponse> {
             st.requests.push(req.clone())
             st.responses.try_remove(0)
         })
         let .Some(response) = next else {
-            fail PiError.new("faux transport has no remaining scripted responses")
+            fail AiError.new("faux transport has no remaining scripted responses")
         }
         if response.status < 200 || response.status >= 300 {
             return response

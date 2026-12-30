@@ -1,6 +1,6 @@
 namespace ai
 
-priv fn build_http_request(req: TransportRequest) -> http.ClientRequest fails { PiError } {
+priv fn build_http_request(req: TransportRequest) -> http.ClientRequest fails { AiError } {
     let request = match req.method {
         "GET" => http.ClientRequest.get(req.url),
         "PUT" => http.ClientRequest.put(req.url),
@@ -21,7 +21,7 @@ priv fn build_http_request(req: TransportRequest) -> http.ClientRequest fails { 
                 current = next
             },
             .Err(error) => {
-                fail PiError.new("invalid HTTP header: ${error}")
+                fail AiError.new("invalid HTTP header: ${error}")
             },
         }
     }
@@ -40,33 +40,33 @@ needs {
     std.sys.Poll,
     std.sys.Clock,
 } {
-    fn send(req: TransportRequest) -> TransportResponse fails { PiError } {
+    fn send(req: TransportRequest) -> TransportResponse fails { AiError } {
         let request = build_http_request(req)?
         let response = try http.Client.execute(request)
         match response {
             .Ok(resp) => {
                 let body = match try std.text.from_utf8(resp.body) {
                     .Ok(text) => text,
-                    .Err(_) => fail PiError.new("HTTP response body is not valid UTF-8"),
+                    .Err(_) => fail AiError.new("HTTP response body is not valid UTF-8"),
                 }
                 TransportResponse { status: resp.status, headers: Vec.new(), body }
             },
-            .Err(error) => fail PiError.new("HTTP transport error: ${error}"),
+            .Err(error) => fail AiError.new("HTTP transport error: ${error}"),
         }
     }
 
-    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError } {
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { AiError } {
         let request = build_http_request(req)?
         let stream = match try http.HttpStream.open(request, config) {
             .Ok(value) => value,
-            .Err(error) => fail PiError.new("HTTP stream open failed: ${error}"),
+            .Err(error) => fail AiError.new("HTTP stream open failed: ${error}"),
         }
         defer http.HttpStream.close(move stream)
         let status = http.HttpStream.status(stream)
         if status < 200 || status >= 300 {
             let body = match try http.HttpStream.read_all_text(mut stream) {
                 .Ok(text) => text,
-                .Err(error) => fail PiError.new("HTTP stream read failed: ${error}"),
+                .Err(error) => fail AiError.new("HTTP stream read failed: ${error}"),
             }
             return TransportResponse { status, headers: Vec.new(), body }
         }
@@ -75,7 +75,7 @@ needs {
         })
         match streamed {
             .Ok(_) => TransportResponse { status, headers: Vec.new(), body: "" },
-            .Err(error) => fail PiError.new("HTTP SSE stream failed: ${error}"),
+            .Err(error) => fail AiError.new("HTTP SSE stream failed: ${error}"),
         }
     }
 }

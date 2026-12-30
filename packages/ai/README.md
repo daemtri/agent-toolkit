@@ -26,7 +26,7 @@ Included:
   - `anthropic-messages`
 - `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `faux`
   provider catalogs and `stream_simple` / `complete_simple`
-- `agent_core` adapter layer `ai.PiModel` implementing
+- `agent_core` adapter layer `ai.ModelBridge` implementing
   `agent_core.Model` (with tool calls, thinking, usage, and streaming deltas)
 
 Not included yet (later phases): OAuth/credential store, Google/Vertex/Azure,
@@ -101,12 +101,12 @@ Provider protocol is selected by `Model.api`:
 All provider functions encode transport/HTTP/protocol failures as an
 `AssistantStream` whose final `AssistantMessage` has `stop_reason == .Error`
 and `error_message` set; `complete_simple` returns that final message.
-`ai.PiModel` converts those into `agent_core` error assistant messages, so
+`ai.ModelBridge` converts those into `agent_core` error assistant messages, so
 `agent_core.Agent` sees normal error turns.
 
 ## Agent integration
 
-Provide `ai.PiModel` alongside a `ai.Transport`, `ai.Auth`, and
+Provide `ai.ModelBridge` alongside a `ai.Transport`, `ai.Auth`, and
 `ai.FauxProvider` layer:
 
 ```blood
@@ -115,7 +115,7 @@ provide {
     Auth.Static([("deepseek", "sk-ds")]),
     FauxProvider.Echo,
     ModelCatalog.Builtin,
-    PiModel,
+    ModelBridge,
     // ... agent_core layers
 } {
     let config = agent_core.AgentConfig.new(agent_core.ModelSpec {

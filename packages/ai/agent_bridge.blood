@@ -303,15 +303,15 @@ priv fn bridge_state_new() -> std.sync.Mutex<BridgeState> {
 
 /// Adapter exposing `ai` models as the `agent_core.Model` effect.
 /// Provide `ai.Transport.*`, `ai.Auth.*`, `ai.FauxProvider.*` and this layer.
-pub layer PiModel: agent_core.Model needs { Transport, Auth, FauxProvider, ModelCatalog, std.sys.Clock } {
+pub layer ModelBridge: agent_core.Model needs { Transport, Auth, FauxProvider, ModelCatalog, std.sys.Clock } {
     let state: std.sync.Mutex<BridgeState> = bridge_state_new()
 
     fn open(req: agent_core.ModelRequest) -> agent_core.ModelTurn fails { agent_core.AgentError } {
         let model_spec = req.model.clone()
-        let pi_model = bridge_model(model_spec.clone(), req.thinking_level)
+        let ai_model = bridge_model(model_spec.clone(), req.thinking_level)
         let context = bridge_context(req)
         let options = bridge_options(req)
-        let stream = stream_simple(pi_model, context, options)
+        let stream = stream_simple(ai_model, context, options)
         let chunks = bridge_stream_chunks(model_spec, stream)
         let id = std.sync.Mutex.with<BridgeState, u64>(state, |mut st: BridgeState| -> u64 {
             let id = st.next_id

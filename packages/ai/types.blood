@@ -1,16 +1,16 @@
 namespace ai
 
-pub struct PiError {
+pub struct AiError {
     pub message: str,
     pub status: u16,
 }
 
-pub fn PiError.new(move message: str) -> PiError {
-    PiError { message, status: 0 }
+pub fn AiError.new(move message: str) -> AiError {
+    AiError { message, status: 0 }
 }
 
-pub fn PiError.http(status: u16, move message: str) -> PiError {
-    PiError { message, status }
+pub fn AiError.http(status: u16, move message: str) -> AiError {
+    AiError { message, status }
 }
 
 @derive(Copy, Eq, Show)

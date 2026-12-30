@@ -105,13 +105,13 @@ test "models registry resolves catalog models and providers" {
             assert model.api == .OpenAiResponses
             assert model.provider == "openai"
         },
-        .None => fail PiError.new("missing openai model"),
+        .None => fail AiError.new("missing openai model"),
     }
     let deepseek = models.get_model("deepseek", "deepseek-chat")
     assert deepseek is .Some(_)
     match deepseek {
         .Some(model) => assert model.api == .OpenAiCompletions,
-        .None => fail PiError.new("missing deepseek model"),
+        .None => fail AiError.new("missing deepseek model"),
     }
     assert models.get_model("openai", "missing") is .None
     assert models.models_for("anthropic").len() == 2
@@ -182,7 +182,7 @@ test "openai completions streams tool calls" {
                 assert found.name == "get_time"
                 assert found.arguments_json == "{\"tz\":\"UTC\"}"
             },
-            .None => fail PiError.new("missing tool call"),
+            .None => fail AiError.new("missing tool call"),
         }
     }
 }
@@ -256,7 +256,7 @@ test "openai responses parses function calls" {
                 assert call.name == "lookup"
                 assert call.arguments_json == "{\"q\":\"x\"}"
             },
-            .None => fail PiError.new("missing function call"),
+            .None => fail AiError.new("missing function call"),
         }
     }
 }
@@ -309,7 +309,7 @@ test "anthropic messages parses tool use blocks" {
                 assert call.name == "lookup"
                 assert call.arguments_json == "{\"q\":\"y\"}"
             },
-            .None => fail PiError.new("missing tool use"),
+            .None => fail AiError.new("missing tool use"),
         }
     }
 }
@@ -330,7 +330,7 @@ test "anthropic messages turns http failure into error stream" {
     }
 }
 
-test "pi model bridge drives agent_core with faux provider" {
+test "model bridge drives agent_core with faux provider" {
     let model_spec = agent_core.ModelSpec {
         id: "faux-echo",
         name: "Faux Echo",
@@ -343,7 +343,7 @@ test "pi model bridge drives agent_core with faux provider" {
         Transport.Faux(Vec.new()),
         Auth.Empty,
         FauxProvider.Echo,
-        PiModel,
+        ModelBridge,
         ModelCatalog.Builtin,
         agent_core.AgentEvents.Record,
         agent_core.ContextPolicy.Default,
@@ -364,7 +364,7 @@ test "pi model bridge drives agent_core with faux provider" {
                 let text = content_text_from_agent(message.content.clone())
                 assert text == "faux: hi"
             },
-            _ => fail PiError.new("expected assistant message"),
+            _ => fail AiError.new("expected assistant message"),
         }
     }
 }
@@ -380,7 +380,7 @@ priv fn content_text_from_agent(content: Vec<agent_core.Content>) -> str {
     std.text.join(parts, "")
 }
 
-test "pi model bridge maps openai completions chunks through agent_core Model service" {
+test "model bridge maps openai completions chunks through agent_core Model service" {
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" bridge\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
     let responses: Vec<TransportResponse> = Vec.new()
     responses.push(TransportResponse.ok(body))
@@ -396,7 +396,7 @@ test "pi model bridge maps openai completions chunks through agent_core Model se
         Transport.Faux(move responses),
         Auth.Empty,
         FauxProvider.Echo,
-        PiModel,
+        ModelBridge,
         ModelCatalog.Builtin,
         std.sys.Clock.Fixed,
     } {
@@ -494,7 +494,7 @@ test "custom model catalog exposes base url and model metadata" {
                 assert model.base_url == "http://127.0.0.1:9999/v1"
                 assert model.max_tokens == 2048
             },
-            .None => fail PiError.new("missing custom model"),
+            .None => fail AiError.new("missing custom model"),
         }
         assert ModelCatalog.resolve("custom", "missing") is .None
     }
