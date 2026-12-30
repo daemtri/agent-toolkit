@@ -1,0 +1,884 @@
+namespace env
+
+@derive(Show)
+pub struct MemoryExecScript {
+    pub command: ExecCommand,
+    pub result: Option<ExecResult>,
+    pub error: Option<ExecutionError>,
+}
+
+pub fn MemoryExecScript.ok(move command: ExecCommand, move result: ExecResult) -> MemoryExecScript {
+    MemoryExecScript {
+        command,
+        result: .Some(result),
+        error: .None,
+    }
+}
+
+pub fn MemoryExecScript.fail(move command: ExecCommand, move error: ExecutionError) -> MemoryExecScript {
+    MemoryExecScript {
+        command,
+        result: .None,
+        error: .Some(error),
+    }
+}
+
+@derive(Show)
+pub struct MemoryEnvOptions {
+    pub id: str,
+    pub platform: str,
+    pub arch: str,
+    pub home: str,
+    pub cwd: str,
+    pub tmp_dir: str,
+    pub exec_script: Vec<MemoryExecScript>,
+}
+
+pub fn MemoryEnvOptions.default() -> MemoryEnvOptions {
+    MemoryEnvOptions {
+        id: "memory",
+        platform: "linux",
+        arch: "x64",
+        home: "/home/user",
+        cwd: "/workspace",
+        tmp_dir: "/tmp",
+        exec_script: Vec.new(),
+    }
+}
+
+priv enum MemNodeKind {
+    File { bytes: Vec<u8> },
+    Dir,
+}
+
+priv struct MemNode {
+    kind: MemNodeKind,
+    mtime_ms: u64,
+}
+
+priv struct MemoryState {
+    info: EnvInfo,
+    tmp_dir: str,
+    exec_script: Vec<MemoryExecScript>,
+    nodes: Map<str, MemNode>,
+    next_temp: u64,
+    clock_ms: u64,
+}
+
+priv fn mem_exec_command_same(left: ExecCommand, right: ExecCommand) -> bool {
+    match left {
+        .Shell { command } => match right {
+            .Shell { command: other } => command == other,
+            _ => false,
+        },
+        .Argv { argv } => match right {
+            .Argv { argv: other } => {
+                if argv.len() != other.len() {
+                    return false
+                }
+                let i = 0u64
+                while i < argv.len() {
+                    if argv[i] != other[i] {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn mem_state_new(move options: MemoryEnvOptions) -> std.sync.Mutex<MemoryState> {
+    let info = EnvInfo {
+        id: options.id.clone(),
+        platform: options.platform.clone(),
+        arch: options.arch.clone(),
+        home: options.home.clone(),
+        cwd: options.cwd.clone(),
+    }
+    let st = MemoryState {
+        info,
+        tmp_dir: options.tmp_dir,
+        exec_script: options.exec_script,
+        nodes: Map.new(),
+        next_temp: 0,
+        clock_ms: 0,
+    }
+    let platform = st.info.platform.clone()
+    let root = path_root(platform.clone(), st.info.cwd.clone())
+    match mem_mkdir_all(mut st, platform.clone(), root) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let home = st.info.home.clone()
+    match mem_mkdir_all(mut st, platform.clone(), home) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let cwd = st.info.cwd.clone()
+    match mem_mkdir_all(mut st, platform.clone(), cwd) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let tmp = st.tmp_dir.clone()
+    match mem_mkdir_all(mut st, platform, tmp) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    std.sync.Mutex.new(st)
+}
+
+priv fn mem_resolve(st: MemoryState, path: str) -> Result<str, FileError> {
+    resolve_path(st.info, path)
+}
+
+priv fn mem_mkdir_all(
+    mut st: MemoryState,
+    platform: str,
+    path: str,
+) -> Result<(), FileError> {
+    if st.nodes.contains(path) {
+        let node = st.nodes.lookup(path) ?? MemNode { kind: .Dir, mtime_ms: 0 }
+        match node.kind {
+            .Dir => return Result.Ok(()),
+            .File { .. } => {
+                return Result.Err(FileError.at(
+                    .NotDirectory,
+                    "path component is not a directory",
+                    path.clone(),
+                ))
+            },
+        }
+    }
+    let root = path_root(platform.clone(), path.clone())
+    if path == root {
+        st.clock_ms += 1
+        st.nodes.insert(
+            path.clone(),
+            MemNode {
+                kind: .Dir,
+                mtime_ms: st.clock_ms,
+            },
+        )
+        return Result.Ok(())
+    }
+    let parent = path_parent(platform.clone(), path.clone())
+    match mem_mkdir_all(mut st, platform, parent) {
+        .Ok(_) => (),
+        .Err(error) => return Result.Err(error),
+    }
+    st.clock_ms += 1
+    st.nodes.insert(
+        path.clone(),
+        MemNode {
+            kind: .Dir,
+            mtime_ms: st.clock_ms,
+        },
+    )
+    Result.Ok(())
+}
+
+priv fn mem_mkdir_one(
+    mut st: MemoryState,
+    platform: str,
+    path: str,
+) -> Result<(), FileError> {
+    if st.nodes.contains(path) {
+        return Result.Err(FileError.at(.Unknown, "file already exists", path.clone()))
+    }
+    let parent = path_parent(platform.clone(), path.clone())
+    match st.nodes.lookup(parent.clone()) {
+        .Some(node) => match node.kind {
+            .Dir => (),
+            .File { .. } => {
+                return Result.Err(FileError.at(
+                    .NotDirectory,
+                    "parent path is not a directory",
+                    parent,
+                ))
+            },
+        },
+        .None => {
+            return Result.Err(FileError.at(
+                .NotFound,
+                "parent directory not found",
+                parent,
+            ))
+        },
+    }
+    st.clock_ms += 1
+    st.nodes.insert(
+        path.clone(),
+        MemNode {
+            kind: .Dir,
+            mtime_ms: st.clock_ms,
+        },
+    )
+    Result.Ok(())
+}
+
+priv fn mem_parent_dir_exists(
+    st: MemoryState,
+    platform: str,
+    path: str,
+) -> Result<(), FileError> {
+    let parent = path_parent(platform, path.clone())
+    match st.nodes.lookup(parent.clone()) {
+        .Some(node) => match node.kind {
+            .Dir => Result.Ok(()),
+            .File { .. } => Result.Err(FileError.at(
+                .NotDirectory,
+                "parent path is not a directory",
+                parent,
+            )),
+        },
+        .None => Result.Err(FileError.at(
+            .NotFound,
+            "parent directory not found",
+            parent,
+        )),
+    }
+}
+
+priv fn mem_write_bytes(
+    mut st: MemoryState,
+    path: str,
+    content: Vec<u8>,
+    append: bool,
+) -> Result<(), FileError> {
+    let resolved = match mem_resolve(st, path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let platform = st.info.platform.clone()
+    match st.nodes.lookup(resolved.clone()) {
+        .Some(node) => match node.kind {
+            .Dir => Result.Err(FileError.at(
+                .IsDirectory,
+                "path is a directory",
+                resolved.clone(),
+            )),
+            .File { bytes } => {
+                let next: Vec<u8> = if append {
+                    let merged = bytes.clone()
+                    let i = 0u64
+                    while i < content.len() {
+                        merged.push(content[i])
+                        i += 1
+                    }
+                    merged
+                } else {
+                    content.clone()
+                }
+                st.clock_ms += 1
+                let mtime = st.clock_ms
+                st.nodes.insert(
+                    resolved.clone(),
+                    MemNode {
+                        kind: .File { bytes: next },
+                        mtime_ms: mtime,
+                    },
+                )
+                Result.Ok(())
+            },
+        },
+        .None => {
+            if append {
+                match mem_parent_dir_exists(st, platform.clone(), resolved.clone()) {
+                    .Ok(_) => (),
+                    .Err(error) => return Result.Err(error),
+                }
+            } else {
+                let parent = path_parent(platform.clone(), resolved.clone())
+                match mem_mkdir_all(mut st, platform.clone(), parent) {
+                    .Ok(_) => (),
+                    .Err(error) => return Result.Err(error),
+                }
+            }
+            st.clock_ms += 1
+            let mtime = st.clock_ms
+            st.nodes.insert(
+                resolved.clone(),
+                MemNode {
+                    kind: .File { bytes: content.clone() },
+                    mtime_ms: mtime,
+                },
+            )
+            Result.Ok(())
+        },
+    }
+}
+
+priv fn mem_read_node(
+    st: MemoryState,
+    path: str,
+) -> Result<(str, MemNode), FileError> {
+    let resolved = match mem_resolve(st, path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    match st.nodes.lookup(resolved.clone()) {
+        .Some(node) => Result.Ok((resolved, node)),
+        .None => Result.Err(FileError.at(.NotFound, "file or directory not found", resolved)),
+    }
+}
+
+priv fn mem_read_binary_file(st: MemoryState, path: str) -> Result<Vec<u8>, FileError> {
+    match mem_read_node(st, path) {
+        .Ok(found) => {
+            let resolved = found.0
+            let node = found.1
+            match node.kind {
+                .File { bytes } => Result.Ok(bytes),
+                .Dir => Result.Err(FileError.at(
+                    .IsDirectory,
+                    "path is a directory",
+                    resolved,
+                )),
+            }
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn mem_read_text_file(st: MemoryState, path: str) -> Result<str, FileError> {
+    match mem_read_node(st, path) {
+        .Ok(found) => {
+            let resolved = found.0
+            let node = found.1
+            match node.kind {
+                .Dir => Result.Err(FileError.at(
+                    .IsDirectory,
+                    "path is a directory",
+                    resolved,
+                )),
+                .File { bytes } => {
+                    let decoded = try std.text.from_utf8(bytes)
+                    match decoded {
+                        .Ok(text) => Result.Ok(text),
+                        .Err(_) => Result.Err(FileError.at(
+                            .Invalid,
+                            "file is not valid UTF-8",
+                            resolved,
+                        )),
+                    }
+                },
+            }
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn mem_truncate_file(
+    mut st: MemoryState,
+    path: str,
+    size: u64,
+) -> Result<(), FileError> {
+    match mem_read_node(st, path) {
+        .Ok(found) => {
+            let resolved = found.0
+            let node = found.1
+            match node.kind {
+                .Dir => Result.Err(FileError.at(
+                    .IsDirectory,
+                    "path is a directory",
+                    resolved,
+                )),
+                .File { bytes } => {
+                    let next: Vec<u8> = if size <= bytes.len() {
+                        bytes.slice(0, size)
+                    } else {
+                        let grown = bytes.clone()
+                        while grown.len() < size {
+                            grown.push(0u8)
+                        }
+                        grown
+                    }
+                    st.clock_ms += 1
+                    let mtime = st.clock_ms
+                    st.nodes.insert(
+                        resolved.clone(),
+                        MemNode {
+                            kind: .File { bytes: next },
+                            mtime_ms: mtime,
+                        },
+                    )
+                    Result.Ok(())
+                },
+            }
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn mem_file_info(st: MemoryState, path: str) -> Result<FileInfo, FileError> {
+    match mem_read_node(st, path) {
+        .Ok(found) => {
+            let resolved = found.0
+            let node = found.1
+            let platform = st.info.platform.clone()
+            let kind = FileKind.File
+            let size = 0u64
+            match node.kind {
+                .File { bytes } => {
+                    kind = FileKind.File
+                    size = bytes.len()
+                },
+                .Dir => {
+                    kind = FileKind.Directory
+                    size = 0u64
+                },
+            }
+            Result.Ok(FileInfo {
+                name: path_basename(platform, resolved.clone()),
+                path: resolved,
+                kind,
+                size,
+                mtime_ms: node.mtime_ms,
+            })
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn mem_list_dir(st: MemoryState, path: str) -> Result<Vec<FileInfo>, FileError> {
+    match mem_read_node(st, path) {
+        .Ok(found) => {
+            let resolved = found.0
+            let node = found.1
+            match node.kind {
+                .File { .. } => return Result.Err(FileError.at(
+                    .NotDirectory,
+                    "path is not a directory",
+                    resolved,
+                )),
+                .Dir => (),
+            }
+            let platform = st.info.platform.clone()
+            let out: Vec<FileInfo> = Vec.new()
+            let entries = st.nodes.entries()
+            for entry in entries {
+                let key = entry.0.clone()
+                if key == resolved {
+                    continue
+                }
+                if path_parent(platform.clone(), key.clone()) != resolved {
+                    continue
+                }
+                let kind = FileKind.File
+                let size = 0u64
+                let mtime_ms = entry.1.mtime_ms
+                match entry.1.kind {
+                    .File { bytes } => {
+                        kind = FileKind.File
+                        size = bytes.len()
+                    },
+                    .Dir => {
+                        kind = FileKind.Directory
+                        size = 0u64
+                    },
+                }
+                out.push(FileInfo {
+                    name: path_basename(platform.clone(), key.clone()),
+                    path: key,
+                    kind,
+                    size,
+                    mtime_ms,
+                })
+            }
+            let i = 1u64
+            while i < out.len() {
+                let current = out[i].clone()
+                let j = i
+                while j > 0u64 {
+                    let previous = out[j - 1u64].clone()
+                    if previous.name > current.name {
+                        out[j] = previous
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+                out[j] = current
+                i += 1
+            }
+            Result.Ok(out)
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn mem_mkdir_path(
+    mut st: MemoryState,
+    path: str,
+    recursive: bool,
+) -> Result<(), FileError> {
+    let resolved = match mem_resolve(st, path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let platform = st.info.platform.clone()
+    if recursive {
+        mem_mkdir_all(mut st, platform, resolved)
+    } else {
+        mem_mkdir_one(mut st, platform, resolved)
+    }
+}
+
+priv fn mem_remove_path(
+    mut st: MemoryState,
+    path: str,
+    recursive: bool,
+    force: bool,
+) -> Result<(), FileError> {
+    let resolved = match mem_resolve(st, path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let platform = st.info.platform.clone()
+    let root = path_root(platform.clone(), resolved.clone())
+    if resolved == root {
+        return Result.Err(FileError.at(
+            .PermissionDenied,
+            "cannot remove the root directory",
+            resolved,
+        ))
+    }
+    if !st.nodes.contains(resolved.clone()) {
+        if force {
+            return Result.Ok(())
+        }
+        return Result.Err(FileError.at(.NotFound, "path not found", resolved))
+    }
+    let node = st.nodes.lookup(resolved.clone()) ?? MemNode { kind: .Dir, mtime_ms: 0 }
+    match node.kind {
+        .File { .. } => {
+            let _ = st.nodes.remove(resolved)
+            Result.Ok(())
+        },
+        .Dir => {
+            if !recursive {
+                return Result.Err(FileError.at(
+                    .Invalid,
+                    "cannot remove a directory without recursive",
+                    resolved,
+                ))
+            }
+            let prefix = resolved.clone()
+            prefix.push(if platform == "windows" { "\\" } else { "/" })
+            let keys: Vec<str> = Vec.new()
+            let entries = st.nodes.entries()
+            for entry in entries {
+                if entry.0 == resolved || entry.0.starts_with(prefix.clone()) {
+                    keys.push(entry.0.clone())
+                }
+            }
+            for key in keys {
+                let _ = st.nodes.remove(key)
+            }
+            Result.Ok(())
+        },
+    }
+}
+
+priv fn mem_rename_path(
+    mut st: MemoryState,
+    source_path: str,
+    destination_path: str,
+) -> Result<(), FileError> {
+    let source = match mem_resolve(st, source_path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let destination = match mem_resolve(st, destination_path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let platform = st.info.platform.clone()
+    if source == destination {
+        if st.nodes.contains(source.clone()) {
+            return Result.Ok(())
+        }
+        return Result.Err(FileError.at(.NotFound, "path not found", source))
+    }
+    if !st.nodes.contains(source.clone()) {
+        return Result.Err(FileError.at(.NotFound, "path not found", source))
+    }
+    let source_node = st.nodes.lookup(source.clone()) ?? MemNode { kind: .Dir, mtime_ms: 0 }
+    match mem_parent_dir_exists(st, platform.clone(), destination.clone()) {
+        .Ok(_) => (),
+        .Err(error) => return Result.Err(error),
+    }
+    let source_is_dir = match source_node.kind {
+        .Dir => true,
+        .File { .. } => false,
+    }
+    if st.nodes.contains(destination.clone()) {
+        let existing = st.nodes.lookup(destination.clone()) ?? MemNode { kind: .Dir, mtime_ms: 0 }
+        match existing.kind {
+            .Dir => {
+                return Result.Err(FileError.at(
+                    .Unknown,
+                    "destination is a directory",
+                    destination,
+                ))
+            },
+            .File { .. } => {
+                if source_is_dir {
+                    return Result.Err(FileError.at(
+                        .Unknown,
+                        "cannot replace a file with a directory",
+                        destination,
+                    ))
+                }
+                let _ = st.nodes.remove(destination.clone())
+            },
+        }
+    }
+    let sep = if platform == "windows" { "\\" } else { "/" }
+    let prefix = source.clone()
+    prefix.push(sep)
+    let moves: Vec<(str, str)> = Vec.new()
+    let entries = st.nodes.entries()
+    for entry in entries {
+        let key = entry.0.clone()
+        if key == source || key.starts_with(prefix.clone()) {
+            let suffix = key[source.len()..].clone()
+            let target = destination.clone()
+            target.push(suffix)
+            moves.push((key, target))
+        }
+    }
+    for item in moves {
+        let old_key = item.0.clone()
+        let new_key = item.1.clone()
+        match st.nodes.remove(old_key) {
+            .Some(node) => st.nodes.insert(new_key, node),
+            .None => (),
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn mem_format_counter(value: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, value)
+    while digits.len() < 6 {
+        let padded = "0"
+        padded.push(digits.clone())
+        digits = padded
+    }
+    digits
+}
+
+priv fn mem_create_temp(
+    mut st: MemoryState,
+    prefix: str,
+    suffix: str,
+    make_dir: bool,
+) -> Result<str, FileError> {
+    let platform = st.info.platform.clone()
+    let tmp = match mem_resolve(st, st.tmp_dir.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    match mem_mkdir_all(mut st, platform.clone(), tmp.clone()) {
+        .Ok(_) => (),
+        .Err(error) => return Result.Err(error),
+    }
+    let done = false
+    let result = ""
+    while !done {
+        st.next_temp += 1
+        let leaf = prefix.clone()
+        leaf.push(mem_format_counter(st.next_temp))
+        leaf.push(suffix.clone())
+        let candidate = join_path_parts(platform.clone(), [tmp.clone(), leaf])
+        if !st.nodes.contains(candidate.clone()) {
+            st.clock_ms += 1
+            let mtime = st.clock_ms
+            let node = if make_dir {
+                MemNode { kind: .Dir, mtime_ms: mtime }
+            } else {
+                MemNode {
+                    kind: .File { bytes: Vec.new() },
+                    mtime_ms: mtime,
+                }
+            }
+            st.nodes.insert(candidate.clone(), node)
+            result = candidate
+            done = true
+        }
+    }
+    Result.Ok(result)
+}
+
+priv fn mem_exec(
+    st: MemoryState,
+    command: ExecCommand,
+    options: ExecOptions,
+) -> Result<ExecResult, ExecutionError> {
+    match options.timeout_ms {
+        .Some(value) => {
+            if value == 0u64 {
+                return Result.Err(ExecutionError.new(
+                    .Timeout,
+                    "Invalid timeout: must be positive",
+                ))
+            }
+        },
+        .None => (),
+    }
+    let i = 0u64
+    while i < st.exec_script.len() {
+        let script = st.exec_script.get_cloned(i) ?? MemoryExecScript.ok(
+            ExecCommand.shell(""),
+            ExecResult.new(1, Vec.new(), Vec.new(), 0),
+        )
+        if mem_exec_command_same(script.command, command.clone()) {
+            match script.error {
+                .Some(error) => return Result.Err(error),
+                .None => (),
+            }
+            match script.result {
+                .Some(result) => return Result.Ok(result),
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    let message = "command not scripted: "
+    message.push(ExecCommand.label(command))
+    Result.Err(ExecutionError.new(.SpawnError, message))
+}
+
+pub layer ExecutionEnv.Memory(move options: MemoryEnvOptions): ExecutionEnv {
+    let state: std.sync.Mutex<MemoryState> = mem_state_new(move options)
+
+    fn info() -> EnvInfo {
+        std.sync.Mutex.with<MemoryState, EnvInfo>(state, |mut st: MemoryState| -> EnvInfo {
+            st.info.clone()
+        })
+    }
+
+    fn absolute_path(path: str) -> Result<str, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<str, FileError>>(state, |mut st: MemoryState| -> Result<str, FileError> {
+            mem_resolve(st, path)
+        })
+    }
+
+    fn join_path(parts: Vec<str>) -> Result<str, FileError> {
+        let platform = std.sync.Mutex.with<MemoryState, str>(state, |mut st: MemoryState| -> str {
+            st.info.platform.clone()
+        })
+        Result.Ok(join_path_parts(platform, parts))
+    }
+
+    fn read_text_file(path: str) -> Result<str, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<str, FileError>>(state, |mut st: MemoryState| -> Result<str, FileError> {
+            mem_read_text_file(st, path)
+        })
+    }
+
+    fn read_binary_file(path: str) -> Result<Vec<u8>, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<Vec<u8>, FileError>>(state, |mut st: MemoryState| -> Result<Vec<u8>, FileError> {
+            mem_read_binary_file(st, path)
+        })
+    }
+
+    fn write_file(path: str, content: Vec<u8>) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_write_bytes(mut st, path, content, false)
+        })
+    }
+
+    fn append_file(path: str, content: Vec<u8>) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_write_bytes(mut st, path, content, true)
+        })
+    }
+
+    fn truncate_file(path: str, size: u64) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_truncate_file(mut st, path, size)
+        })
+    }
+
+    fn rename_file(source_path: str, destination_path: str) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_rename_path(mut st, source_path, destination_path)
+        })
+    }
+
+    fn file_info(path: str) -> Result<FileInfo, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<FileInfo, FileError>>(state, |mut st: MemoryState| -> Result<FileInfo, FileError> {
+            mem_file_info(st, path)
+        })
+    }
+
+    fn list_dir(path: str) -> Result<Vec<FileInfo>, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<Vec<FileInfo>, FileError>>(state, |mut st: MemoryState| -> Result<Vec<FileInfo>, FileError> {
+            mem_list_dir(st, path)
+        })
+    }
+
+    fn canonical_path(path: str) -> Result<str, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<str, FileError>>(state, |mut st: MemoryState| -> Result<str, FileError> {
+            let resolved = match mem_resolve(st, path) {
+                .Ok(value) => value,
+                .Err(error) => return Result.Err(error),
+            }
+            if !st.nodes.contains(resolved.clone()) {
+                return Result.Err(FileError.at(.NotFound, "path not found", resolved))
+            }
+            Result.Ok(resolved)
+        })
+    }
+
+    fn exists(path: str) -> Result<bool, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<bool, FileError>>(state, |mut st: MemoryState| -> Result<bool, FileError> {
+            match mem_resolve(st, path) {
+                .Ok(resolved) => Result.Ok(st.nodes.contains(resolved)),
+                .Err(error) => Result.Err(error),
+            }
+        })
+    }
+
+    fn create_dir(path: str, recursive: bool) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_mkdir_path(mut st, path, recursive)
+        })
+    }
+
+    fn remove(path: str, recursive: bool, force: bool) -> Result<(), FileError> {
+        std.sync.Mutex.with<MemoryState, Result<(), FileError>>(state, |mut st: MemoryState| -> Result<(), FileError> {
+            mem_remove_path(mut st, path, recursive, force)
+        })
+    }
+
+    fn create_temp_dir(prefix: str) -> Result<str, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<str, FileError>>(state, |mut st: MemoryState| -> Result<str, FileError> {
+            mem_create_temp(mut st, prefix, "", true)
+        })
+    }
+
+    fn create_temp_file(prefix: str, suffix: str) -> Result<str, FileError> {
+        std.sync.Mutex.with<MemoryState, Result<str, FileError>>(state, |mut st: MemoryState| -> Result<str, FileError> {
+            mem_create_temp(mut st, prefix, suffix, false)
+        })
+    }
+
+    fn exec(command: ExecCommand, options: ExecOptions) -> Result<ExecResult, ExecutionError> {
+        std.sync.Mutex.with<MemoryState, Result<ExecResult, ExecutionError>>(state, |mut st: MemoryState| -> Result<ExecResult, ExecutionError> {
+            mem_exec(st, command, options)
+        })
+    }
+
+    fn cleanup() {
+        std.sync.Mutex.with<MemoryState, ()>(state, |mut st: MemoryState| {
+            let _ = st.clock_ms
+        })
+    }
+}

@@ -1,0 +1,40 @@
+namespace env
+
+/// Shareable execution environment: path resolution, file operations, temp files,
+/// and command execution. Implementations are layers (Memory, Remote, or a
+/// host-provided local layer).
+pub shareable service ExecutionEnv {
+    fn info() -> EnvInfo;
+    fn absolute_path(path: str) -> Result<str, FileError>;
+    fn join_path(parts: Vec<str>) -> Result<str, FileError>;
+    fn read_text_file(path: str) -> Result<str, FileError>;
+    fn read_binary_file(path: str) -> Result<Vec<u8>, FileError>;
+    fn write_file(path: str, content: Vec<u8>) -> Result<(), FileError>;
+    fn append_file(path: str, content: Vec<u8>) -> Result<(), FileError>;
+    fn truncate_file(path: str, size: u64) -> Result<(), FileError>;
+    fn rename_file(source_path: str, destination_path: str) -> Result<(), FileError>;
+    fn file_info(path: str) -> Result<FileInfo, FileError>;
+    fn list_dir(path: str) -> Result<Vec<FileInfo>, FileError>;
+    fn canonical_path(path: str) -> Result<str, FileError>;
+    fn exists(path: str) -> Result<bool, FileError>;
+    fn create_dir(path: str, recursive: bool) -> Result<(), FileError>;
+    fn remove(path: str, recursive: bool, force: bool) -> Result<(), FileError>;
+    fn create_temp_dir(prefix: str) -> Result<str, FileError>;
+    fn create_temp_file(prefix: str, suffix: str) -> Result<str, FileError>;
+    fn exec(command: ExecCommand, options: ExecOptions) -> Result<ExecResult, ExecutionError>;
+    fn cleanup();
+}
+
+/// Transport boundary between `ExecutionEnv.Remote` and a daemon. Each call
+/// exchanges one encoded request frame for one encoded response frame.
+pub shareable service EnvTransport {
+    fn exchange(frame: Vec<u8>) -> Result<Vec<u8>, EnvError>;
+}
+
+pub fn write_text_file(path: str, content: str) -> Result<(), FileError> needs { ExecutionEnv } {
+    ExecutionEnv.write_file(path, std.bytes.of_str(content))
+}
+
+pub fn append_text_file(path: str, content: str) -> Result<(), FileError> needs { ExecutionEnv } {
+    ExecutionEnv.append_file(path, std.bytes.of_str(content))
+}

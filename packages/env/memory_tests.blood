@@ -1,0 +1,331 @@
+namespace env
+
+test "env memory reads writes and mutates files" {
+    provide { ExecutionEnv.Memory(MemoryEnvOptions.default()) } {
+        let info = ExecutionEnv.info()
+        assert info.id == "memory"
+        assert info.platform == "linux"
+        assert info.cwd == "/workspace"
+        match ExecutionEnv.absolute_path("notes/a.txt") {
+            .Ok(path) => assert path == "/workspace/notes/a.txt",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.join_path(["a", "b"]) {
+            .Ok(path) => assert path == "a/b",
+            .Err(_) => assert false,
+        }
+
+        match ExecutionEnv.write_file("notes/a.txt", std.bytes.of_str("hello")) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("notes/a.txt") {
+            .Ok(text) => assert text == "hello",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.file_info("notes/a.txt") {
+            .Ok(info) => {
+                assert info.name == "a.txt"
+                assert info.path == "/workspace/notes/a.txt"
+                assert info.kind == .File
+                assert info.size == 5
+            },
+            .Err(_) => assert false,
+        }
+
+        match ExecutionEnv.append_file("notes/a.txt", std.bytes.of_str(" world")) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("notes/a.txt") {
+            .Ok(text) => assert text == "hello world",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.truncate_file("notes/a.txt", 5u64) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("notes/a.txt") {
+            .Ok(text) => assert text == "hello",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.truncate_file("notes/a.txt", 8u64) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_binary_file("notes/a.txt") {
+            .Ok(bytes) => {
+                assert bytes.len() == 8
+                assert bytes[0] == 104u8
+                assert bytes[5] == 0u8
+                assert bytes[7] == 0u8
+            },
+            .Err(_) => assert false,
+        }
+
+        match ExecutionEnv.rename_file("notes/a.txt", "notes/b.txt") {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("notes/a.txt") {
+            .Ok(value) => assert !value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("notes/b.txt") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.canonical_path("notes/b.txt") {
+            .Ok(path) => assert path == "/workspace/notes/b.txt",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.list_dir("notes") {
+            .Ok(entries) => {
+                assert entries.len() == 1
+                assert entries[0].name == "b.txt"
+            },
+            .Err(_) => assert false,
+        }
+
+        match write_text_file("notes/c.txt", "see") {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match append_text_file("notes/c.txt", " you") {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("notes/c.txt") {
+            .Ok(text) => assert text == "see you",
+            .Err(_) => assert false,
+        }
+
+        let binary: Vec<u8> = Vec.new()
+        binary.push(0u8)
+        binary.push(255u8)
+        binary.push(1u8)
+        match ExecutionEnv.write_file("bin/data.bin", binary.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_binary_file("bin/data.bin") {
+            .Ok(bytes) => {
+                assert bytes.len() == 3
+                assert bytes[0] == 0u8
+                assert bytes[1] == 255u8
+                assert bytes[2] == 1u8
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "env memory directories and errors" {
+    provide { ExecutionEnv.Memory(MemoryEnvOptions.default()) } {
+        match ExecutionEnv.create_dir("d/e", true) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("d/e") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_dir("d/e", true) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_dir("d/e", false) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .Unknown,
+        }
+        match ExecutionEnv.create_dir("single", false) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_dir("single/child", false) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.write_file("f", std.bytes.of_str("x")) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_dir("f/x", true) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotDirectory,
+        }
+        match ExecutionEnv.create_dir("newdir/child", false) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.create_dir("newdir", false) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_dir("newdir/child", false) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+
+        match ExecutionEnv.remove("missing", false, false) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.remove("missing", false, true) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.remove("d", false, false) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .Invalid,
+        }
+        match ExecutionEnv.remove("d", true, false) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("d/e") {
+            .Ok(value) => assert !value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.remove("/", true, false) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .PermissionDenied,
+        }
+
+        match ExecutionEnv.list_dir("f") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotDirectory,
+        }
+        match ExecutionEnv.read_text_file("single") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .IsDirectory,
+        }
+        match ExecutionEnv.read_text_file("missing.txt") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        let invalid: Vec<u8> = Vec.new()
+        invalid.push(255u8)
+        invalid.push(254u8)
+        match ExecutionEnv.write_file("bad.txt", invalid) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("bad.txt") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .Invalid,
+        }
+        match ExecutionEnv.append_file("no-parent/x", std.bytes.of_str("x")) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.write_file("no-parent/y", std.bytes.of_str("y")) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.rename_file("missing-file", "target") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.canonical_path("missing-file") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.file_info("missing-file") {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .NotFound,
+        }
+        match ExecutionEnv.exists("missing-file") {
+            .Ok(value) => assert !value,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "env memory temp files and scripted exec" {
+    let options = MemoryEnvOptions.default()
+    options.exec_script.push(
+        MemoryExecScript.ok(
+            ExecCommand.shell("echo hi"),
+            ExecResult.new(0, std.bytes.of_str("hi\n"), Vec.new(), 5u64),
+        ),
+    )
+    let failure = ExecutionError.with_exit(.Timeout, "slow", 9i64)
+    options.exec_script.push(
+        MemoryExecScript.fail(ExecCommand.argv(["boom"]), failure),
+    )
+
+    provide { ExecutionEnv.Memory(move options) } {
+        match ExecutionEnv.create_temp_dir("tmp-") {
+            .Ok(path) => assert path == "/tmp/tmp-000001",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_temp_file("f-", ".txt") {
+            .Ok(path) => assert path == "/tmp/f-000002.txt",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_temp_dir("") {
+            .Ok(path) => assert path == "/tmp/000003",
+            .Err(_) => assert false,
+        }
+
+        match ExecutionEnv.exec(ExecCommand.shell("echo hi"), ExecOptions.default()) {
+            .Ok(result) => {
+                assert result.exit_code == 0
+                assert result.stdout.len() == 3
+                assert result.stdout[0] == 104u8
+                assert result.duration_ms == 5
+            },
+            .Err(_) => assert false,
+        }
+        let failed = ExecutionEnv.exec(
+            ExecCommand.argv(["boom"]),
+            ExecOptions.default(),
+        )
+        match failed {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert error.code == .Timeout
+                assert error.message == "slow"
+                assert error.exit_code is .Some(9i64)
+            },
+        }
+        match ExecutionEnv.exec(ExecCommand.shell("missing"), ExecOptions.default()) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .SpawnError,
+        }
+        let zero_timeout = ExecOptions.default()
+        zero_timeout.timeout_ms = .Some(0u64)
+        match ExecutionEnv.exec(ExecCommand.shell("echo hi"), zero_timeout) {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.code == .Timeout,
+        }
+        ExecutionEnv.cleanup()
+    }
+}
+
+test "env memory initial tree and deterministic listing" {
+    provide { ExecutionEnv.Memory(MemoryEnvOptions.default()) } {
+        match ExecutionEnv.list_dir("/") {
+            .Ok(entries) => {
+                assert entries.len() == 3
+                assert entries[0].name == "home"
+                assert entries[1].name == "tmp"
+                assert entries[2].name == "workspace"
+            },
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("/home/user") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("/tmp") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("/workspace") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+    }
+}
