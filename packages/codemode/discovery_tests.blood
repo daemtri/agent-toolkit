@@ -1,0 +1,157 @@
+namespace codemode
+
+priv fn discovery_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn discovery_test_catalog() -> CodemodeCatalog {
+    let catalog = CodemodeCatalog.new()
+    catalog.namespaces.push(
+        CodemodeNamespace.new("mcp__docs", "Docs server")
+            .with_instructions("Search and read documentation pages."),
+    )
+    catalog.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+    catalog.tools.push(CodemodeTool.new("delete_file", "Delete a file", "{}"))
+    catalog.tools.push(CodemodeTool.new("read_file", "Read a file", "{}"))
+    catalog.tools.push(CodemodeTool.new("search_docs", "Search documentation", "{}"))
+    catalog.tools.push(CodemodeTool.new("mcp__docs__search", "Search docs pages", "{}"))
+    catalog.tools.push(CodemodeTool.new("echo_mentions", "A tool mentioning echo in its text", "{}"))
+    catalog
+}
+
+test "codemode ranking favors exact names coverage and local names" {
+    let catalog = discovery_test_catalog()
+    let delete_rank = rank_codemode_tools(catalog.clone(), "delete file", 5)
+    assert delete_rank.len() >= 1
+    assert delete_rank[0] == "delete_file"
+
+    let docs_rank = rank_codemode_tools(catalog.clone(), "search docs", 5)
+    assert docs_rank[0] == "mcp__docs__search"
+
+    let exact_rank = rank_codemode_tools(catalog.clone(), "echo", 5)
+    assert exact_rank[0] == "echo"
+
+    let limited = rank_codemode_tools(catalog.clone(), "file", 1)
+    assert limited.len() == 1
+    assert limited[0] == "delete_file" || limited[0] == "read_file"
+
+    assert rank_codemode_tools(catalog.clone(), "", 5).is_empty()
+    assert rank_codemode_tools(catalog.clone(), "file", 0).is_empty()
+    assert rank_codemode_tools(catalog, "zzzznotfound", 5).is_empty()
+
+    let searched = search_codemode_tools(discovery_test_catalog(), "docs", 2)
+    assert searched.len() == 2
+    assert searched[0].name == "mcp__docs__search"
+}
+
+test "codemode discovery globals answer api search and describe calls" {
+    let catalog = discovery_test_catalog()
+    let globals = discovery_globals()
+    assert globals.len() == 4
+    let names = ""
+    for global in globals {
+        if !names.is_empty() {
+            names.push(",")
+        }
+        names.push(global.name.clone())
+    }
+    assert names == "api,searchTools,describeTool,describeNamespace"
+
+    let search = match discover_codemode(catalog.clone(), "searchTools", "[\"search docs\"]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("searchTools failed"),
+    }
+    let search_value = discovery_parse(search)
+    assert search_value.is_array()
+    assert search_value.len() >= 1
+    let first = search_value.at_view(0) ?? std.json.Value.Null
+    match first.get_view("name") {
+        .Some(name_value) => assert name_value.as_str() is .Some("mcp__docs__search"),
+        .None => assert false,
+    }
+
+    let limited = match discover_codemode(catalog.clone(), "searchTools", "[{\"query\":\"file\",\"limit\":1}]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("limited searchTools failed"),
+    }
+    let limited_value = discovery_parse(limited)
+    assert limited_value.len() == 1
+
+    let describe = match discover_codemode(catalog.clone(), "describeTool", "[\"echo\"]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("describeTool failed"),
+    }
+    let describe_text = discovery_parse(describe)
+    let .Some(sample) = describe_text.as_str() else {
+        fail agent_core.AgentError.new("describeTool result not string")
+    }
+    assert sample.contains("Echo text")
+    assert sample.contains("echo(args: unknown)")
+
+    let namespace_result = match discover_codemode(catalog.clone(), "describeNamespace", "[\"mcp__docs\"]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("describeNamespace failed"),
+    }
+    let namespace_value = discovery_parse(namespace_result)
+    match namespace_value.get_view("name") {
+        .Some(name_value) => assert name_value.as_str() is .Some("mcp__docs"),
+        .None => assert false,
+    }
+    assert namespace_value.get_view("tools") is .Some(_)
+
+    let api = match discover_codemode(catalog.clone(), "api", "[\"echo\"]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("api failed"),
+    }
+    let api_text = discovery_parse(api)
+    let .Some(text) = api_text.as_str() else {
+        fail agent_core.AgentError.new("api result not string")
+    }
+    assert text.contains("Echo text")
+    assert text.contains("echo(args: unknown)")
+
+    let api_search = match discover_codemode(catalog.clone(), "api", "[{\"query\":\"docs\"}]") {
+        .Ok(value) => value,
+        .Err(_) => fail agent_core.AgentError.new("api search failed"),
+    }
+    assert api_search.contains("mcp__docs__search")
+
+    match discover_codemode(catalog.clone(), "describeTool", "[\"missing\"]") {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("unknown tool"),
+    }
+    match discover_codemode(catalog, "unknownGlobal", "[]") {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("unknown discovery global"),
+    }
+}
+
+test "codemode with catalog exposes discovery globals to scripts" {
+    let catalog = discovery_test_catalog()
+    let options = CodemodeOptions.default()
+    options.tools.push(CodemodeTool.new("echo", "Echo text", "{}"))
+    let specs: Vec<agent_core.ToolSpec> = Vec.new()
+    let scripts: Vec<agent_core.ToolScript> = Vec.new()
+    provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
+        let source = "const found = await searchTools('echo');\nconst decl = await api('echo');\nconst ns = await describeNamespace('mcp__docs');\nreturn { count: found.length, hasDecl: decl.includes('echo(args:'), ns: ns.name };"
+        let result = run_codemode_with_catalog(source, options, catalog.clone())
+        assert result.ok
+        assert result.value_json is .Some("{\"count\":2,\"hasDecl\":true,\"ns\":\"mcp__docs\"}")
+        assert result.calls.is_empty()
+    }
+}
+
+test "codemode catalog section always lists names and respects description budget" {
+    let catalog = discovery_test_catalog()
+    let full = render_codemode_catalog_section(catalog.clone(), 100)
+    assert full.contains("## Namespaces")
+    assert full.contains("- mcp__docs: Docs server")
+    assert full.contains("## Tools")
+    assert full.contains("- echo: Echo text")
+
+    let tiny = render_codemode_catalog_section(catalog, 1)
+    assert tiny.contains("- mcp__docs")
+    assert tiny.contains("- echo")
+    assert !tiny.contains("Docs server")
+    assert !tiny.contains("Echo text")
+}

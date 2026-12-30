@@ -1,0 +1,794 @@
+namespace codemode
+
+@derive(Show)
+pub struct CodemodeNamespace {
+    pub name: str,
+    pub description: str,
+    pub instructions: str,
+}
+
+pub fn CodemodeNamespace.new(move name: str, move description: str) -> CodemodeNamespace {
+    CodemodeNamespace {
+        name,
+        description,
+        instructions: "",
+    }
+}
+
+pub fn CodemodeNamespace.with_instructions(
+    ns: CodemodeNamespace,
+    move instructions: str,
+) -> CodemodeNamespace {
+    let out = ns.clone()
+    out.instructions = instructions
+    out
+}
+
+@derive(Show)
+pub struct CodemodeCatalog {
+    pub tools: Vec<CodemodeTool>,
+    pub namespaces: Vec<CodemodeNamespace>,
+}
+
+pub fn CodemodeCatalog.new() -> CodemodeCatalog {
+    CodemodeCatalog { tools: Vec.new(), namespaces: Vec.new() }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn disc_parse_json(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn disc_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn disc_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn disc_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+priv fn disc_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn disc_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn disc_field_raw(key: str, raw: str) -> str {
+    let out = std.json.encode<str>(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn disc_field_str(key: str, value: str) -> str {
+    disc_field_raw(key, std.json.encode<str>(value))
+}
+
+priv fn disc_arg_str(args: Vec<std.json.Value>, index: u64) -> Option<str> {
+    if index >= args.len() {
+        return Option.None
+    }
+    args[index].as_str()
+}
+
+// ---------------------------------------------------------------------------
+// Tokenization / ranking
+// ---------------------------------------------------------------------------
+
+priv fn disc_is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn disc_tokenize(text: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(text)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let start = 0u64
+    let in_token = false
+    while i < lower.len() {
+        let c = lower.byte(i)
+        if disc_is_word_byte(c) {
+            if !in_token {
+                start = i
+                in_token = true
+            }
+        } else if in_token {
+            out.push(lower[start..i].clone())
+            in_token = false
+        }
+        i += 1
+    }
+    if in_token {
+        out.push(lower[start..i].clone())
+    }
+    out
+}
+
+priv fn disc_unique_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for token in disc_tokenize(text) {
+        let exists = false
+        let j = 0u64
+        while j < out.len() {
+            if out[j] == token {
+                exists = true
+                break
+            }
+            j += 1
+        }
+        if !exists {
+            out.push(token.clone())
+        }
+    }
+    out
+}
+
+priv fn disc_token_present(tokens: Vec<str>, target: str) -> bool {
+    let i = 0u64
+    while i < tokens.len() {
+        if tokens[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn disc_counts(text: str) -> Vec<(str, u64)> {
+    let counts: Vec<(str, u64)> = Vec.new()
+    for token in disc_tokenize(text) {
+        let token_owned = token.clone()
+        let found = false
+        let i = 0u64
+        while i < counts.len() {
+            if counts[i].0 == token_owned {
+                let update = (token_owned.clone(), counts[i].1 + 1)
+                counts[i] = update
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            let entry = (token_owned.clone(), 1u64)
+            counts.push(entry)
+        }
+    }
+    counts
+}
+
+priv fn disc_count_of(counts: Vec<(str, u64)>, token: str) -> u64 {
+    let i = 0u64
+    while i < counts.len() {
+        if counts[i].0 == token {
+            return counts[i].1
+        }
+        i += 1
+    }
+    0u64
+}
+
+priv fn disc_namespace_for(catalog: CodemodeCatalog, tool_name: str) -> Option<CodemodeNamespace> {
+    let best: Option<CodemodeNamespace> = .None
+    let best_len = 0u64
+    let i = 0u64
+    while i < catalog.namespaces.len() {
+        let ns = catalog.namespaces[i].clone()
+        let prefix = ns.name.clone()
+        prefix.push("__")
+        if tool_name.starts_with(prefix) && ns.name.len() > best_len {
+            best = Option.Some(ns)
+            best_len = prefix.len()
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn disc_local_name(name: str) -> str {
+    let parts = name.split("__")
+    if parts.is_empty() {
+        return name.clone()
+    }
+    parts.get_cloned(parts.len() - 1) ?? ""
+}
+
+priv fn disc_tool_in_namespace(tool: CodemodeTool, namespaces: Vec<CodemodeNamespace>, namespace_name: str) -> bool {
+    let i = 0u64
+    while i < namespaces.len() {
+        if namespaces[i].name == namespace_name {
+            let prefix = namespace_name.clone()
+            prefix.push("__")
+            return tool.name.starts_with(prefix)
+        }
+        i += 1
+    }
+    false
+}
+
+priv struct DiscScored {
+    name: str,
+    score: f64,
+    covered: u64,
+    exact: bool,
+    order: u64,
+}
+
+priv fn disc_better(left: DiscScored, right: DiscScored) -> bool {
+    if left.exact != right.exact {
+        return left.exact
+    }
+    if left.covered != right.covered {
+        return left.covered > right.covered
+    }
+    if left.score != right.score {
+        return left.score > right.score
+    }
+    left.order < right.order
+}
+
+/// Ranks catalog tools by a BM25-style score over tool names, namespace text,
+/// descriptions, and parameter schemas. Stable tie order; exact name/local-name
+/// matches and query-term coverage win first.
+pub fn rank_codemode_tools(catalog: CodemodeCatalog, query: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if limit == 0 || catalog.tools.is_empty() {
+        return out
+    }
+    let query_terms = disc_unique_tokens(query)
+    if query_terms.is_empty() {
+        return out
+    }
+    let query_norm = std.text.ascii_lower_str(query.trim())
+
+    let names: Vec<str> = Vec.new()
+    let name_tokens: Vec<Vec<str>> = Vec.new()
+    let local_tokens: Vec<Vec<str>> = Vec.new()
+    let ns_tokens: Vec<Vec<str>> = Vec.new()
+    let text_counts: Vec<Vec<(str, u64)>> = Vec.new()
+    let text_lengths: Vec<f64> = Vec.new()
+    let exacts: Vec<bool> = Vec.new()
+    let total_len = 0.0
+    let i = 0u64
+    while i < catalog.tools.len() {
+        let tool = catalog.tools[i].clone()
+        names.push(tool.name.clone())
+        name_tokens.push(disc_tokenize(tool.name))
+        local_tokens.push(disc_tokenize(disc_local_name(tool.name)))
+        let ns_text = match disc_namespace_for(catalog.clone(), tool.name) {
+            .Some(ns) => {
+                let combined = ns.description.clone()
+                combined.push(" ")
+                combined.push(ns.instructions)
+                combined
+            },
+            .None => "",
+        }
+        ns_tokens.push(disc_tokenize(ns_text))
+        let text = tool.description.clone()
+        text.push(" ")
+        text.push(tool.parameters_json.clone())
+        match tool.output_schema_json.clone() {
+            .Some(schema) => {
+                text.push(" ")
+                text.push(schema)
+            },
+            .None => (),
+        }
+        let counts = disc_counts(text)
+        let len = 0.0
+        let c = 0u64
+        while c < counts.len() {
+            len += counts[c].1.to_f64()
+            c += 1
+        }
+        text_lengths.push(len)
+        text_counts.push(counts)
+        total_len += len
+        let local_lower = std.text.ascii_lower_str(disc_local_name(tool.name))
+        let ident_lower = std.text.ascii_lower_str(to_codemode_identifier(tool.name))
+        exacts.push(
+            query_norm == std.text.ascii_lower_str(tool.name.trim())
+                || query_norm == local_lower
+                || query_norm == ident_lower,
+        )
+        i += 1
+    }
+    let avg_len = if total_len > 0.0 { total_len / catalog.tools.len().to_f64() } else { 1.0 }
+    let scored: Vec<DiscScored> = Vec.new()
+    let d = 0u64
+    while d < names.len() {
+        let score = 0.0
+        let covered = 0u64
+        let K1 = 1.2
+        let B = 0.75
+        let NAME_WEIGHT = 3.0
+        let NS_WEIGHT = 0.5
+        let norm = K1 * (1.0 - B + B * text_lengths[d] / avg_len)
+        let q = 0u64
+        while q < query_terms.len() {
+            let term = query_terms[q].clone()
+            let in_name = disc_token_present(name_tokens[d].clone(), term)
+            let in_ns = disc_token_present(ns_tokens[d].clone(), term)
+            let count = disc_count_of(text_counts[d].clone(), term)
+            let weight = (if in_name { NAME_WEIGHT } else { 0.0 })
+                + (if in_ns { NS_WEIGHT } else { 0.0 })
+                + (count.to_f64() * (K1 + 1.0)) / (count.to_f64() + norm)
+            if weight > 0.0 {
+                covered += 1
+            }
+            score += weight
+            q += 1
+        }
+        if score <= 0.0 {
+            d += 1
+            continue
+        }
+        let local = local_tokens[d].clone()
+        if !local.is_empty() {
+            let all = true
+            let li = 0u64
+            while li < local.len() {
+                if !disc_token_present(query_terms.clone(), local[li]) {
+                    all = false
+                }
+                li += 1
+            }
+            if all {
+                score += 2.0
+            }
+        }
+        let item = DiscScored {
+            name: names[d].clone(),
+            score,
+            covered,
+            exact: exacts[d],
+            order: d,
+        }
+        scored.push(item)
+        d += 1
+    }
+    // Stable insertion sort: exact, coverage, score, original order.
+    let s = 1u64
+    while s < scored.len() {
+        let current = scored[s].clone()
+        let j = s
+        while j > 0 {
+            let previous = scored[j - 1].clone()
+            if disc_better(current.clone(), previous.clone()) {
+                scored[j] = previous
+                j -= 1
+            } else {
+                break
+            }
+        }
+        scored[j] = current
+        s += 1
+    }
+    let take = if limit < scored.len() { limit } else { scored.len() }
+    let k = 0u64
+    while k < take {
+        out.push(scored[k].name.clone())
+        k += 1
+    }
+    out
+}
+
+pub fn search_codemode_tools(catalog: CodemodeCatalog, query: str, limit: u64) -> Vec<CodemodeTool> {
+    let out: Vec<CodemodeTool> = Vec.new()
+    let names = rank_codemode_tools(catalog.clone(), query, limit)
+    for name in names {
+        let i = 0u64
+        while i < catalog.tools.len() {
+            if catalog.tools[i].name == name {
+                out.push(catalog.tools[i].clone())
+                break
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Discovery declarations + globals
+// ---------------------------------------------------------------------------
+
+pub fn discovery_globals() -> Vec<CodemodeGlobal> {
+    let globals: Vec<CodemodeGlobal> = Vec.new()
+    globals.push(
+        CodemodeGlobal.new("api", "Show API declarations for tools or namespaces", "{\"type\":\"array\"}")
+            .with_spread()
+            .with_output_schema("{\"type\":\"string\"}"),
+    )
+    globals.push(
+        CodemodeGlobal.new("searchTools", "Search tools by query and optional namespace", "{\"type\":\"array\"}")
+            .with_spread()
+            .with_output_schema("{\"type\":\"array\"}"),
+    )
+    globals.push(
+        CodemodeGlobal.new("describeTool", "Describe one tool and its declaration", "{\"type\":\"array\"}")
+            .with_spread()
+            .with_output_schema("{\"type\":\"string\"}"),
+    )
+    globals.push(
+        CodemodeGlobal.new("describeNamespace", "Describe a namespace and its tools", "{\"type\":\"array\"}")
+            .with_spread()
+            .with_output_schema("{\"type\":\"object\"}"),
+    )
+    globals
+}
+
+priv fn disc_find_tool(catalog: CodemodeCatalog, name: str) -> Option<CodemodeTool> {
+    let i = 0u64
+    while i < catalog.tools.len() {
+        let tool = catalog.tools[i].clone()
+        if tool.name == name || to_codemode_identifier(tool.name) == name {
+            return Option.Some(tool)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn disc_find_namespace(catalog: CodemodeCatalog, name: str) -> Option<CodemodeNamespace> {
+    let i = 0u64
+    while i < catalog.namespaces.len() {
+        if catalog.namespaces[i].name == name {
+            return Option.Some(catalog.namespaces[i].clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn disc_tools_in_namespace(catalog: CodemodeCatalog, namespace_name: str) -> Vec<CodemodeTool> {
+    let out: Vec<CodemodeTool> = Vec.new()
+    let i = 0u64
+    while i < catalog.tools.len() {
+        let tool = catalog.tools[i].clone()
+        if disc_tool_in_namespace(tool.clone(), catalog.namespaces.clone(), namespace_name) {
+            out.push(tool)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn disc_tool_summary_json(tool: CodemodeTool, include_declaration: bool) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(disc_field_str("name", tool.name))
+    parts.push(disc_field_str("description", tool.description))
+    if include_declaration {
+        parts.push(disc_field_str("declaration", render_codemode_tool_signature(tool)))
+    }
+    disc_object(parts)
+}
+
+priv fn disc_string_arg(args: Vec<std.json.Value>, index: u64, label: str) -> Result<str, str> {
+    match disc_arg_str(args, index) {
+        .Some(value) => Result.Ok(value.clone()),
+        .None => {
+            let message = "expected ${label} string"
+            Result.Err(message)
+        },
+    }
+}
+
+pub fn discover_codemode(
+    catalog: CodemodeCatalog,
+    global_name: str,
+    args_json: str,
+) -> Result<str, str> {
+    let .Some(args_value) = disc_parse_json(args_json) else {
+        return Result.Err("discovery arguments are not valid JSON")
+    }
+    if !args_value.is_array() {
+        return Result.Err("discovery arguments must be a JSON array")
+    }
+    let args: Vec<std.json.Value> = Vec.new()
+    let i = 0u64
+    let len = args_value.len()
+    while i < len {
+        match args_value.at_view(i) {
+            .Some(item) => args.push(item.to_owned()),
+            .None => (),
+        }
+        i += 1
+    }
+    match global_name {
+        "searchTools" => {
+            let query = ""
+            let limit = 8u64
+            let namespace_filter: Option<str> = .None
+            if args.len() > 0 {
+                if args[0].as_str() is .Some(text) {
+                    query = text.clone()
+                } else if args[0].is_object() {
+                    match disc_get(args[0].clone(), "query") {
+                        .Some(query_value) => {
+                            if query_value.as_str() is .Some(text) {
+                                query = text.clone()
+                            }
+                        },
+                        .None => (),
+                    }
+                    match disc_get(args[0].clone(), "limit") {
+                        .Some(limit_value) => {
+                            if limit_value.as_u64() is .Some(number) {
+                                limit = number
+                            }
+                        },
+                        .None => (),
+                    }
+                    match disc_get(args[0].clone(), "namespace") {
+                        .Some(ns_value) => {
+                            if ns_value.as_str() is .Some(ns_name) {
+                                namespace_filter = Option.Some(ns_name.clone())
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            if args.len() > 1 && args[1].is_object() {
+                match disc_get(args[1].clone(), "limit") {
+                    .Some(limit_value) => {
+                        if limit_value.as_u64() is .Some(number) {
+                            limit = number
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            let filtered = CodemodeCatalog.new()
+            filtered.namespaces = catalog.namespaces.clone()
+            match namespace_filter {
+                .Some(ns_name) => {
+                    for tool in catalog.tools {
+                        if disc_tool_in_namespace(tool.clone(), catalog.namespaces.clone(), ns_name) {
+                            filtered.tools.push(tool.clone())
+                        }
+                    }
+                },
+                .None => {
+                    for tool in catalog.tools {
+                        filtered.tools.push(tool.clone())
+                    }
+                },
+            }
+            let matches = search_codemode_tools(filtered, query, limit)
+            let parts: Vec<str> = Vec.new()
+            for tool in matches {
+                parts.push(disc_tool_summary_json(tool, true))
+            }
+            Result.Ok(disc_array(parts))
+        },
+        "describeTool" => {
+            let name = match disc_string_arg(args, 0, "tool name") {
+                .Ok(value) => value,
+                .Err(error) => return Result.Err(error),
+            }
+            match disc_find_tool(catalog, name) {
+                .Some(tool) => Result.Ok(std.json.encode<str>(render_codemode_tool_sample(tool))),
+                .None => {
+                    let message = "unknown tool: ${name}"
+                    Result.Err(message)
+                },
+            }
+        },
+        "describeNamespace" => {
+            let name = match disc_string_arg(args, 0, "namespace name") {
+                .Ok(value) => value,
+                .Err(error) => return Result.Err(error),
+            }
+            match disc_find_namespace(catalog.clone(), name.clone()) {
+                .Some(ns) => {
+                    let tools = disc_tools_in_namespace(catalog, name)
+                    let tool_parts: Vec<str> = Vec.new()
+                    for tool in tools {
+                        tool_parts.push(disc_tool_summary_json(tool, true))
+                    }
+                    let parts: Vec<str> = Vec.new()
+                    parts.push(disc_field_str("name", ns.name))
+                    parts.push(disc_field_str("description", ns.description))
+                    parts.push(disc_field_str("instructions", ns.instructions))
+                    parts.push(disc_field_raw("tools", disc_array(tool_parts)))
+                    Result.Ok(disc_object(parts))
+                },
+                .None => {
+                    let message = "unknown namespace: ${name}"
+                    Result.Err(message)
+                },
+            }
+        },
+        "api" => {
+            let requested: Vec<std.json.Value> = Vec.new()
+            if args.len() == 1 && args[0].is_array() {
+                let nested = args[0].clone()
+                let j = 0u64
+                let n = nested.len()
+                while j < n {
+                    match nested.at_view(j) {
+                        .Some(item) => requested.push(item.to_owned()),
+                        .None => (),
+                    }
+                    j += 1
+                }
+            } else {
+                for item in args {
+                    requested.push(item.clone())
+                }
+            }
+            let sections: Vec<str> = Vec.new()
+            if requested.is_empty() {
+                let declarations = render_codemode_declarations(catalog.tools.clone(), Vec.new())
+                return Result.Ok(std.json.encode<str>(declarations))
+            }
+            if requested[0].is_object() {
+                let query = match disc_get(requested[0].clone(), "query") {
+                    .Some(value) => value.as_str() ?? "",
+                    .None => "",
+                }
+                let limit = match disc_get(requested[0].clone(), "limit") {
+                    .Some(value) => value.as_u64() ?? 8u64,
+                    .None => 8u64,
+                }
+                let matches = search_codemode_tools(catalog.clone(), query, limit)
+                for tool in matches {
+                    sections.push(render_codemode_tool_sample(tool))
+                }
+                return Result.Ok(std.json.encode<str>(std.text.join(sections, "\n\n")))
+            }
+            for item in requested {
+                let name = match item.as_str() {
+                    .Some(value) => value.clone(),
+                    .None => {
+                        return Result.Err("api() arguments must be strings")
+                    },
+                }
+                match disc_find_tool(catalog.clone(), name.clone()) {
+                    .Some(tool) => sections.push(render_codemode_tool_sample(tool)),
+                    .None => {
+                        match disc_find_namespace(catalog.clone(), name.clone()) {
+                            .Some(ns) => {
+                                let header = "## "
+                                header.push(ns.name.clone())
+                                if !ns.description.is_empty() {
+                                    header.push("\n")
+                                    header.push(ns.description.clone())
+                                }
+                                if !ns.instructions.is_empty() {
+                                    header.push("\n")
+                                    header.push(ns.instructions.clone())
+                                }
+                                sections.push(header)
+                                let ns_tools = disc_tools_in_namespace(catalog.clone(), name)
+                                if !ns_tools.is_empty() {
+                                    sections.push(render_codemode_declarations(ns_tools, Vec.new()))
+                                }
+                            },
+                            .None => {
+                                let message = "unknown tool or namespace: ${name}"
+                                return Result.Err(message)
+                            },
+                        }
+                    },
+                }
+            }
+            Result.Ok(std.json.encode<str>(std.text.join(sections, "\n\n")))
+        },
+        _ => {
+            let message = "unknown discovery global: ${global_name}"
+            Result.Err(message)
+        },
+    }
+}
+
+/// Builds a compact catalog prompt section. Names are always listed;
+/// descriptions are included while the approximate character budget allows.
+pub fn render_codemode_catalog_section(catalog: CodemodeCatalog, budget_tokens: u64) -> str {
+    let budget_chars = if budget_tokens > 1_000_000_000 {
+        4_000_000_000u64
+    } else {
+        budget_tokens * 4
+    }
+    let out = ""
+    let used = 0u64
+    if !catalog.namespaces.is_empty() {
+        out.push("## Namespaces\n")
+        let i = 0u64
+        while i < catalog.namespaces.len() {
+            let ns = catalog.namespaces[i].clone()
+            let line = "- "
+            line.push(ns.name.clone())
+            if !ns.description.is_empty() && used + ns.description.len() + line.len() <= budget_chars {
+                line.push(": ")
+                line.push(ns.description.clone())
+                used += ns.description.len()
+            }
+            used += line.len()
+            out.push(line)
+            out.push("\n")
+            i += 1
+        }
+    }
+    if !catalog.tools.is_empty() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("## Tools\n")
+        let i = 0u64
+        while i < catalog.tools.len() {
+            let tool = catalog.tools[i].clone()
+            let line = "- "
+            line.push(tool.name.clone())
+            if !tool.description.is_empty() && used + tool.description.len() + line.len() <= budget_chars {
+                line.push(": ")
+                line.push(tool.description.clone())
+                used += tool.description.len()
+            }
+            used += line.len()
+            out.push(line)
+            out.push("\n")
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn disc_has_global(globals: Vec<CodemodeGlobal>, name: str) -> bool {
+    let i = 0u64
+    while i < globals.len() {
+        if globals[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Runs codemode and automatically exposes discovery globals backed by `catalog`.
+pub fn run_codemode_with_catalog(
+    source_text: str,
+    options: CodemodeOptions,
+    catalog: CodemodeCatalog,
+) -> CodemodeResult needs { agent_core.ToolRuntime } {
+    let merged = options.clone()
+    for global in discovery_globals() {
+        if !disc_has_global(merged.globals.clone(), global.name.clone()) {
+            merged.globals.push(global.clone())
+        }
+    }
+    run_codemode_with(source_text, merged, |name: str, args: str| -> Result<str, str> {
+        discover_codemode(catalog.clone(), name, args)
+    })
+}
