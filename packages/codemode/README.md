@@ -24,6 +24,15 @@ tools, backed by the pure-Blood engine in `packages/js-engine`.
 - `run_codemode_with(source, options, on_global: (name, args_json) -> Result<str, str>)`
   — host callback receives global name and JSON arguments, returns JSON result text
   or an error message; globals are not recorded in `result.calls`
+- `CodemodeGlobals` (shareable service: `call(name, args_json) -> Result<str, str>`)
+  - `CodemodeGlobals.Empty` rejects every global with “Global <name> has no host handler”
+  - `run_codemode_effect(source, options) -> CodemodeResult needs { agent_core.ToolRuntime, CodemodeGlobals }`
+    routes global calls through the service so hosts can share it with worker tasks
+- `run_codemode_isolated(source, options) -> CodemodeResult needs { agent_core.ToolRuntime, CodemodeGlobals, std.tasks.Tasks }`
+  runs one `std.tasks.par_map` task via `run_codemode_effect`; provide
+  `std.tasks.PoolTasks` for a separate worker thread, or `std.tasks.Tasks.Deterministic`
+  for inline deterministic tests. Handlers and services must be shareable/thread-safe
+  when using `PoolTasks`
 - `render_codemode_declarations(tools, globals) -> str` — TypeScript declarations
   for model prompts (`declare const tools`, `declare function`, `namespace.member`)
   from JSON Schemas (object/properties/required/enum/anyOf/oneOf/arrays/const,
@@ -31,6 +40,64 @@ tools, backed by the pure-Blood engine in `packages/js-engine`.
 - `render_codemode_options_declarations(options)`, `render_codemode_tool_sample(tool)`,
   `to_codemode_identifier(name)`
 - `execute(source) -> CodemodeResult` (default options)
+
+### Discovery and ranking
+
+- `CodemodeNamespace { name, description, instructions }`
+  (`CodemodeNamespace.new(name, description)`, `with_instructions(text)`)
+- `CodemodeCatalog { tools: Vec<CodemodeTool>, namespaces: Vec<CodemodeNamespace> }`
+  (`CodemodeCatalog.new()`)
+- `rank_codemode_tools(catalog, query, limit) -> Vec<str>` returns tool names
+  ordered by exact tool/local-name match, then query-term coverage, then a
+  BM25-style score (name weight 3, namespace text 0.5, description and
+  parameter/output schemas with TF/length normalization), with stable original
+  order for ties. Empty queries, zero limit, and unmatched queries return empty.
+- `search_codemode_tools(catalog, query, limit) -> Vec<CodemodeTool>` returns the
+  same ranked tools with their metadata.
+- `discovery_globals() -> Vec<CodemodeGlobal>` returns four spread globals:
+  - `api()` — declarations for all catalog tools; `api("tool", "namespace", ...)`
+    — declarations for selected tools/namespaces; `api({ query, limit })` —
+    ranked sample declarations
+  - `searchTools(query | { query, limit, namespace })` — JSON array of
+    `{ name, description, declaration }`
+  - `describeTool(name)` — tool declaration/documentation text
+  - `describeNamespace(name)` — JSON `{ name, description, instructions, tools }`
+  (`discover_codemode(catalog, global_name, args_json) -> Result<str, str>`
+  implements these handlers and returns JSON text results or an error message.)
+- `render_codemode_catalog_section(catalog, budget_tokens) -> str` renders compact
+  `## Namespaces` / `## Tools` names plus descriptions while the approximate
+  `budget_tokens * 4` character budget allows.
+- `run_codemode_with_catalog(source, options, catalog) -> CodemodeResult`
+  automatically adds any missing discovery globals to `options.globals` and backs
+  them with `discover_codemode`. Discovery calls are host globals, not recorded
+  in `result.calls`; script tool calls still validate against `options.tools`
+  and pass through `agent_core.ToolRuntime`.
+
+### Result JSON and Agent wrapper
+
+- `codemode_result_to_json(result) -> str` encodes one JSON object with:
+  - `ok`, `value` (parsed JSON value or `null`), `error` (`{ kind, message }` or `null`)
+  - `output`: `{ type: "text", text, console }` or `{ type: "image", data, mimeType }`
+  - `calls`: `{ toolName, argumentsJson, ok, result, errorMessage }`
+  - `storeWrites`: `{ set: { key: value }, delete: [key] }`
+- `codemode_tool_spec(tool_name, options) -> agent_core.ToolSpec` builds a tool
+  spec whose description includes `render_codemode_declarations(options.tools,
+  options.globals)` and whose schema requires a string `code` argument.
+- `CodemodeToolRuntime(tool_name, options): agent_core.ToolRuntime needs { agent_core.ToolRuntime, CodemodeGlobals }`
+  wraps an inner runtime:
+  - `specs()` exposes inner tools and adds the codemode tool (replacing an inner
+    spec with the same name)
+  - `prepare()` delegates inner tools; for codemode it validates JSON arguments
+    with a non-empty string `code`, using label `Code mode`
+  - `execute()` delegates inner tools; for codemode it runs
+    `run_codemode_effect` and returns a `ToolResult` containing script output/
+    value text blocks (or error text), `details` and `structured_content` from
+    `codemode_result_to_json`, and `is_error = true` on failures. Nested tool
+    calls go through the underlying `ToolRuntime`, not back through the wrapper.
+
+`package.blood` declares an empty `ffi` block because Blood 0.0.27 requires the
+package `.Ffi` capability for layers whose call graph reaches the JS engine's
+memory-limit RSS sampling (`std.perf.rss_bytes`).
 
 ### Script environment
 
@@ -98,5 +165,6 @@ provide { agent_core.ToolRuntime.Scripted(move specs, move scripts) } {
   present in the engine core but not exposed as codemode helpers.
 - `max_output_tokens` is enforced as an approximate `tokens * 4` character
   budget for output items.
-- No remote/worker sandbox classes yet; run scripts inside an isolated
-  task/process when hard isolation is required.
+- No remote sandbox or OS-process isolation yet; `run_codemode_isolated` runs on
+  a `std.tasks.Tasks` task (`PoolTasks` gives a worker thread). Use a separate
+  process when hard host-process isolation is required.
