@@ -1,0 +1,63 @@
+namespace ai
+
+pub struct ClassificationResult {
+    pub label: str,
+    pub usage: Usage,
+    pub stop_reason: StopReason,
+    pub error_message: Option<str>,
+}
+
+fn classifier_system_prompt(labels: Vec<str>, instructions: str) -> str {
+    let choices = std.text.join(labels, ", ")
+    if instructions.is_empty() {
+        "Classify the input. Reply with exactly one label from: ${choices}. Reply with the label only."
+    } else {
+        "${instructions}\nReply with exactly one label from: ${choices}. Reply with the label only."
+    }
+}
+
+pub fn classify_with_completions(
+    model: Model,
+    input: str,
+    labels: Vec<str>,
+    instructions: str,
+    options: StreamOptions,
+) -> ClassificationResult needs { Transport, Auth, std.sys.Clock } {
+    if labels.is_empty() {
+        return ClassificationResult {
+            label: "",
+            usage: Usage.empty(),
+            stop_reason: .Error,
+            error_message: .Some("classifier requires at least one label"),
+        }
+    }
+    let context = Context.with_system_prompt(classifier_system_prompt(labels.clone(), instructions))
+    context.push_user(input.clone())
+    let stream = stream_openai_completions(model, context, options)
+    if stream.message.stop_reason == .Error || stream.message.stop_reason == .Aborted {
+        let message = stream.message.error_message ?? "classification request failed"
+        return ClassificationResult {
+            label: "",
+            usage: stream.message.usage.clone(),
+            stop_reason: stream.message.stop_reason,
+            error_message: .Some(message),
+        }
+    }
+    let text = content_text(stream.message.content.clone()).trim()
+    for label in labels {
+        if text == label {
+            return ClassificationResult {
+                label: label.clone(),
+                usage: stream.message.usage.clone(),
+                stop_reason: .Stop,
+                error_message: .None,
+            }
+        }
+    }
+    ClassificationResult {
+        label: "",
+        usage: stream.message.usage.clone(),
+        stop_reason: .Error,
+        error_message: .Some("classifier response did not match any label: ${text}"),
+    }
+}

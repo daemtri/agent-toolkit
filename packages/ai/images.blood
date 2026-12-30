@@ -1,0 +1,119 @@
+namespace ai
+
+pub struct ImageOptions {
+    pub size: str,
+    pub count: u64,
+}
+
+pub fn ImageOptions.default() -> ImageOptions {
+    ImageOptions { size: "1024x1024", count: 1 }
+}
+
+pub struct GeneratedImage {
+    pub data_base64: str,
+    pub mime_type: str,
+    pub revised_prompt: Option<str>,
+}
+
+pub struct ImageResult {
+    pub images: Vec<GeneratedImage>,
+    pub usage: Option<Usage>,
+    pub stop_reason: StopReason,
+    pub error_message: Option<str>,
+}
+
+pub fn image_error_result(stop_reason: StopReason, move message: str) -> ImageResult {
+    ImageResult {
+        images: Vec.new(),
+        usage: .None,
+        stop_reason,
+        error_message: .Some(message),
+    }
+}
+
+pub fn build_openai_image_request(
+    model: Model,
+    prompt: str,
+    options: ImageOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let base = if model.base_url.is_empty() { "https://api.openai.com/v1" } else { model.base_url.trim() }
+    let url = join_url(base, "images/generations")
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    match api_key {
+        .Some(key) => headers.push(("Authorization", "Bearer ${key}")),
+        .None => (),
+    }
+    let body = ""
+    body.push("{\"model\":${json_quote(model.id)}")
+    body.push(",\"prompt\":${json_quote(prompt)}")
+    body.push(",\"n\":${options.count}")
+    body.push(",\"size\":${json_quote(options.size)}")
+    body.push(",\"response_format\":\"b64_json\"}")
+    TransportRequest.post(move url, move headers, move body)
+}
+
+pub fn generate_openai_image(
+    model: Model,
+    prompt: str,
+    options: ImageOptions,
+) -> ImageResult needs { Transport, Auth } {
+    let api_key = Auth.api_key(model.provider)
+    let request = build_openai_image_request(model, prompt, options, api_key)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => return image_error_result(.Error, error.message),
+    }
+    if response.status < 200 || response.status >= 300 {
+        let message = provider_error_message(response.status, response.body)
+        return image_error_result(.Error, move message)
+    }
+    let .Some(root) = json_parse(response.body) else {
+        return image_error_result(.Error, "image response is not valid JSON")
+    }
+    let .Some(data) = json_get(root, "data") else {
+        return image_error_result(.Error, "image response is missing data")
+    }
+    let images: Vec<GeneratedImage> = Vec.new()
+    let i = 0u64
+    let more = true
+    while more {
+        match json_at(data, i) {
+            .Some(item) => {
+                let encoded = json_field_str(item, "b64_json") ?? ""
+                if !encoded.is_empty() {
+                    images.push(GeneratedImage {
+                        data_base64: encoded,
+                        mime_type: "image/png".clone(),
+                        revised_prompt: json_field_str(item, "revised_prompt"),
+                    })
+                }
+                i += 1
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    if images.is_empty() {
+        return image_error_result(.Error, "image response contained no base64 images")
+    }
+    let usage: Option<Usage> = match json_get(root, "usage") {
+        .Some(usage_value) => {
+            let parsed = Usage.empty()
+            parsed.input = json_field_u64(usage_value, "input_tokens") ?? 0
+            parsed.output = json_field_u64(usage_value, "output_tokens") ?? 0
+            parsed.total_tokens = json_field_u64(usage_value, "total_tokens") ?? 0
+            let computed = Usage.estimated_cost(move parsed, model)
+            Option.Some(computed)
+        },
+        .None => .None,
+    }
+    ImageResult {
+        images,
+        usage,
+        stop_reason: .Stop,
+        error_message: .None,
+    }
+}

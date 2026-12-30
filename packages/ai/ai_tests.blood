@@ -733,3 +733,128 @@ test "model catalog rejects invalid json and unknown api" {
     let unknown = try { let _ = models_from_json(bad_api)?; true } catch { AiError { .. } => false }
     assert unknown == false
 }
+test "device code request and polling outcomes" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("{\"device_code\":\"dc-1\",\"user_code\":\"UC-1\",\"verification_uri\":\"https://verify.example\",\"expires_in\":600,\"interval\":5}"))
+    let config = DeviceCodeConfig.new("client-1", "https://auth.example/device", "https://auth.example/token")
+    config.scopes.push("read")
+    provide { Transport.Faux(move responses) } {
+        let device = request_device_code(config)?
+        assert device.device_code == "dc-1"
+        assert device.user_code == "UC-1"
+        assert device.verification_uri == "https://verify.example"
+        assert device.expires_in_seconds == 600
+        assert device.interval_seconds == 5
+        let requests = TransportProbe.requests()
+        assert requests[0].url == "https://auth.example/device"
+        assert requests[0].body.contains("client_id=client-1")
+        assert requests[0].body.contains("scope=read")
+    }
+    let polls: Vec<TransportResponse> = Vec.new()
+    polls.push(TransportResponse.new(400, "{\"error\":\"authorization_pending\"}"))
+    polls.push(TransportResponse.new(400, "{\"error\":\"slow_down\"}"))
+    polls.push(TransportResponse.ok("{\"access_token\":\"at-device\",\"token_type\":\"Bearer\",\"expires_in\":60}"))
+    provide { Transport.Faux(move polls) } {
+        assert poll_device_token(config, "dc-1") is .Pending
+        assert poll_device_token(config, "dc-1") is .SlowDown
+        match poll_device_token(config, "dc-1") {
+            .Token { token } => assert token.access_token == "at-device",
+            _ => fail AiError.new("expected device token"),
+        }
+    }
+}
+
+test "oauth callback parsing and completion" {
+    let callback = parse_oauth_callback("http://127.0.0.1/callback?code=abc%2Fdef&state=state+1")
+    assert (callback.code ?? "") == "abc/def"
+    assert (callback.state ?? "") == "state 1"
+    assert callback.error is .None
+    let failed = parse_oauth_callback("http://127.0.0.1/callback?error=access_denied&error_description=no")
+    assert (failed.error ?? "") == "access_denied"
+
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("{\"access_token\":\"at-cb\",\"token_type\":\"Bearer\"}"))
+    let config = OAuthConfig.new("client-1", "https://auth.example/authorize", "https://auth.example/token", "http://127.0.0.1/callback")
+    provide { Transport.Faux(move responses) } {
+        let token = complete_oauth_callback(config, "http://127.0.0.1/callback?code=code-2&state=state-2", "state-2", "verifier-2")?
+        assert token.access_token == "at-cb"
+        let requests = TransportProbe.requests()
+        assert requests[0].body.contains("code=code-2")
+        assert requests[0].body.contains("code_verifier=verifier-2")
+    }
+}
+
+test "openai image generation parses base64 and usage" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("{\"data\":[{\"b64_json\":\"YWJj\",\"revised_prompt\":\"rp\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":0,\"total_tokens\":2}}"))
+    let model = t_model("openai", "gpt-image-1", .OpenAiResponses)
+    provide {
+        Transport.Faux(move responses),
+        Auth.Static([("openai", "sk-img")]),
+    } {
+        let result = generate_openai_image(model.clone(), "a cat", ImageOptions.default())
+        assert result.stop_reason == .Stop
+        assert result.images.len() == 1
+        assert result.images[0].data_base64 == "YWJj"
+        assert result.images[0].mime_type == "image/png"
+        assert (result.images[0].revised_prompt ?? "") == "rp"
+        assert result.usage is .Some(_)
+        let requests = TransportProbe.requests()
+        assert requests[0].url == "https://api.openai.com/v1/images/generations"
+        assert requests[0].body.contains("\"model\":\"gpt-image-1\"")
+        assert requests[0].body.contains("\"prompt\":\"a cat\"")
+        assert requests[0].body.contains("response_format")
+        assert header_value(requests[0].headers.clone(), "Authorization") is .Some("Bearer sk-img")
+    }
+}
+
+test "openai image generation reports http failure as error result" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.new(500, "{\"error\":{\"message\":\"boom\"}}"))
+    let model = t_model("openai", "gpt-image-1", .OpenAiResponses)
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+    } {
+        let result = generate_openai_image(model.clone(), "a cat", ImageOptions.default())
+        assert result.stop_reason == .Error
+        assert (result.error_message ?? "").contains("boom")
+        assert result.images.len() == 0
+    }
+}
+
+test "classifier uses openai compatible completion labels" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"positive\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    let model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    let labels: Vec<str> = Vec.new()
+    labels.push("positive")
+    labels.push("negative")
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        std.sys.Clock.Fixed,
+    } {
+        let result = classify_with_completions(model.clone(), "great work", labels, "Sentiment classification", StreamOptions.default())
+        assert result.stop_reason == .Stop
+        assert result.label == "positive"
+        let requests = TransportProbe.requests()
+        assert requests[0].body.contains("positive, negative")
+    }
+}
+
+test "telemetry record and null layers" {
+    provide { Telemetry.Record } {
+        let event = TelemetryEvent.new("chat.stream")
+        event.attributes.push(("provider", "openai"))
+        Telemetry.record(event)
+        assert TelemetryLog.len() == 1
+        assert TelemetryLog.events()[0].name == "chat.stream"
+        TelemetryLog.clear()
+        assert TelemetryLog.len() == 0
+    }
+    provide { Telemetry.Null } {
+        Telemetry.record(TelemetryEvent.new("ignored"))
+    }
+}

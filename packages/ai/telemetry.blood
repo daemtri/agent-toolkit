@@ -1,0 +1,57 @@
+namespace ai
+
+pub struct TelemetryEvent {
+    pub name: str,
+    pub attributes: Vec<(str, str)>,
+}
+
+pub fn TelemetryEvent.new(move name: str) -> TelemetryEvent {
+    TelemetryEvent { name, attributes: Vec.new() }
+}
+
+pub service Telemetry {
+    fn record(event: TelemetryEvent);
+}
+
+pub service TelemetryLog {
+    fn events() -> Vec<TelemetryEvent>;
+    fn len() -> u64;
+    fn clear();
+}
+
+pub layer Telemetry.Null: Telemetry {
+    fn record(_event: TelemetryEvent) {}
+}
+
+priv fn telemetry_record_state_new() -> std.sync.Mutex<Vec<TelemetryEvent>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+/// In-memory telemetry collector for tests and simple embedders.
+pub layer Telemetry.Record: Telemetry, TelemetryLog {
+    let state: std.sync.Mutex<Vec<TelemetryEvent>> = telemetry_record_state_new()
+
+    fn record(event: TelemetryEvent) {
+        std.sync.Mutex.with<Vec<TelemetryEvent>, ()>(state, |mut events: Vec<TelemetryEvent>| {
+            events.push(event.clone())
+        })
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        std.sync.Mutex.with<Vec<TelemetryEvent>, Vec<TelemetryEvent>>(state, |mut events: Vec<TelemetryEvent>| -> Vec<TelemetryEvent> {
+            events.clone()
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<Vec<TelemetryEvent>, u64>(state, |mut events: Vec<TelemetryEvent>| -> u64 {
+            events.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<TelemetryEvent>, ()>(state, |mut events: Vec<TelemetryEvent>| {
+            events.clear()
+        })
+    }
+}

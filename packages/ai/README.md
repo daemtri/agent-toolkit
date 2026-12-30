@@ -18,14 +18,18 @@ Included:
 - `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`), `Auth.Store` (via
   `CredentialStore`), and `Auth.EnvFallback` wrapping layer
 - `CredentialStore.Memory` with expiring/non-expiring `Credential`s
-- OAuth PKCE helpers: `prepare_oauth`, `build_authorize_url`,
-  `code_challenge`, `exchange_oauth_code`, `refresh_oauth_token`, and
-  `credential_from_oauth` (authorization-code flow; browser/device-code UX is
-  handled by the host app)
+- OAuth helpers: PKCE (`prepare_oauth`, `build_authorize_url`,
+  `code_challenge`), authorization-code exchange/refresh, browser callback
+  parsing/completion (`parse_oauth_callback`, `complete_oauth_callback`), and
+  device-code flow (`request_device_code`, `poll_device_token`)
 - `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` /
   `ModelCatalog.Dynamic(models)` for custom base URLs and model discovery
 - `models_from_json(text)` catalog parser (providers/models/base URL/costs) and
   `api_from_name` / `api_name` mappings
+- Image generation: `generate_openai_image`, `ImageOptions`, `ImageResult`
+- Classifier: `classify_with_completions`, `ClassificationResult`
+- Telemetry effect: `Telemetry`, `Telemetry.Null`, `Telemetry.Record`,
+  `TelemetryLog`
 - `FauxProvider.Echo` and `FauxProvider.Scripted`
 - Request mapping for `temperature`, `max_tokens`, headers/metadata, reasoning
   effort/thinking budgets, and base64 image content

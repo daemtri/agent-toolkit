@@ -212,3 +212,189 @@ pub fn credential_from_oauth(provider: str, token: OAuthToken, now_ms: u64) -> C
         .None => Credential.new(provider.clone(), token.access_token.clone()),
     }
 }
+
+pub struct DeviceCodeConfig {
+    pub client_id: str,
+    pub client_secret: Option<str>,
+    pub device_authorization_url: str,
+    pub token_url: str,
+    pub scopes: Vec<str>,
+}
+
+pub fn DeviceCodeConfig.new(
+    move client_id: str,
+    move device_authorization_url: str,
+    move token_url: str,
+) -> DeviceCodeConfig {
+    DeviceCodeConfig {
+        client_id,
+        client_secret: .None,
+        device_authorization_url,
+        token_url,
+        scopes: Vec.new(),
+    }
+}
+
+pub struct DeviceCode {
+    pub device_code: str,
+    pub user_code: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: Option<str>,
+    pub expires_in_seconds: u64,
+    pub interval_seconds: u64,
+}
+
+pub enum DeviceTokenPoll {
+    Token { token: OAuthToken },
+    Pending,
+    SlowDown,
+    Error { message: str },
+}
+
+priv fn device_config_form(config: DeviceCodeConfig) -> str {
+    let body = ""
+    body.push("client_id=")
+    body.push(oauth_form_value(config.client_id))
+    match config.client_secret {
+        .Some(secret) => {
+            body.push("&client_secret=")
+            body.push(oauth_form_value(secret))
+        },
+        .None => (),
+    }
+    body
+}
+
+pub fn request_device_code(config: DeviceCodeConfig) -> DeviceCode needs { Transport } fails { AiError } {
+    let body = device_config_form(config)
+    if !config.scopes.is_empty() {
+        body.push("&scope=")
+        body.push(oauth_form_value(std.text.join(config.scopes.clone(), " ")))
+    }
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(("Accept", "application/json"))
+    let request = TransportRequest.post(config.device_authorization_url.clone(), move headers, move body)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_token_error(response.status, response.body)
+    }
+    let .Some(value) = json_parse(response.body) else {
+        fail AiError.new("device authorization response is not valid JSON")
+    }
+    let device_code = json_field_str(value, "device_code") ?? ""
+    let user_code = json_field_str(value, "user_code") ?? ""
+    let verification_uri = json_field_str(value, "verification_uri") ?? ""
+    if device_code.is_empty() || user_code.is_empty() || verification_uri.is_empty() {
+        fail AiError.new("device authorization response is missing required fields")
+    }
+    DeviceCode {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete: json_field_str(value, "verification_uri_complete"),
+        expires_in_seconds: json_field_u64(value, "expires_in") ?? 900,
+        interval_seconds: json_field_u64(value, "interval") ?? 5,
+    }
+}
+
+pub fn poll_device_token(config: DeviceCodeConfig, device_code: str) -> DeviceTokenPoll needs { Transport } {
+    let body = device_config_form(config)
+    body.push("&grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=")
+    body.push(oauth_form_value(device_code))
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(("Accept", "application/json"))
+    let request = TransportRequest.post(config.token_url.clone(), move headers, move body)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => return DeviceTokenPoll.Error { message: error.message },
+    }
+    if response.status >= 200 && response.status < 300 {
+        match try parse_oauth_token(response.status, response.body) {
+            .Ok(token) => return DeviceTokenPoll.Token { token },
+            .Err(error) => return DeviceTokenPoll.Error { message: error.message },
+        }
+    }
+    if json_parse(response.body) is .Some(value) {
+        let error_code = json_field_str(value, "error") ?? ""
+        if error_code == "authorization_pending" {
+            return DeviceTokenPoll.Pending
+        }
+        if error_code == "slow_down" {
+            return DeviceTokenPoll.SlowDown
+        }
+        let description = json_field_str(value, "error_description") ?? error_code
+        if !description.is_empty() {
+            return DeviceTokenPoll.Error { message: description }
+        }
+    }
+    DeviceTokenPoll.Error { message: "device token endpoint returned HTTP ${response.status}" }
+}
+
+pub struct OAuthCallback {
+    pub code: Option<str>,
+    pub state: Option<str>,
+    pub error: Option<str>,
+}
+
+priv fn oauth_decode_form_value(text: str) -> str {
+    let out = ""
+    let decoded = try std.enc.push_percent_decode_form(mut out, text)
+    match decoded {
+        .Ok(_) => out,
+        .Err(_) => text.clone(),
+    }
+}
+
+pub fn parse_oauth_callback(url: str) -> OAuthCallback {
+    let code: Option<str> = .None
+    let state: Option<str> = .None
+    let error: Option<str> = .None
+    let parts = url.split("?")
+    if parts.len() < 2 {
+        return OAuthCallback { code, state, error }
+    }
+    let query_text = parts.get_cloned(1) ?? ""
+    for pair in query_text.split("&") {
+        let fields = pair.split("=")
+        if fields.len() == 0 {
+            continue
+        }
+        let key = oauth_decode_form_value(fields.get_cloned(0) ?? "")
+        let value = oauth_decode_form_value(fields.get_cloned(1) ?? "")
+        match key {
+            "code" => code = .Some(value),
+            "state" => state = .Some(value),
+            "error" => error = .Some(value),
+            _ => (),
+        }
+    }
+    OAuthCallback { code, state, error }
+}
+
+pub fn complete_oauth_callback(
+    config: OAuthConfig,
+    callback_url: str,
+    expected_state: str,
+    verifier: str,
+) -> OAuthToken needs { Transport } fails { AiError } {
+    let callback = parse_oauth_callback(callback_url)
+    if callback.error is .Some(error) {
+        let message = error.clone()
+        fail AiError.new("OAuth authorization failed: ${message}")
+    }
+    let .Some(state) = callback.state else {
+        fail AiError.new("OAuth callback is missing state")
+    }
+    if state != expected_state {
+        fail AiError.new("OAuth callback state mismatch")
+    }
+    let .Some(code) = callback.code else {
+        fail AiError.new("OAuth callback is missing code")
+    }
+    exchange_oauth_code(config, code, verifier)?
+}
