@@ -304,6 +304,36 @@ test "env memory temp files and scripted exec" {
     }
 }
 
+test "env memory supports windows paths" {
+    let options = MemoryEnvOptions.default()
+    options.platform = "windows"
+    options.home = "C:\\Users\\user"
+    options.cwd = "C:\\work"
+    options.tmp_dir = "C:\\tmp"
+    provide { ExecutionEnv.Memory(move options) } {
+        match ExecutionEnv.absolute_path("a\\b.txt") {
+            .Ok(path) => assert path == "C:\\work\\a\\b.txt",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.write_file("a\\b.txt", std.bytes.of_str("hi")) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.read_text_file("C:\\work\\a\\b.txt") {
+            .Ok(text) => assert text == "hi",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.create_temp_dir("t-") {
+            .Ok(path) => assert path == "C:\\tmp\\t-000001",
+            .Err(_) => assert false,
+        }
+        match ExecutionEnv.exists("C:\\Users\\user") {
+            .Ok(value) => assert value,
+            .Err(_) => assert false,
+        }
+    }
+}
+
 test "env memory initial tree and deterministic listing" {
     provide { ExecutionEnv.Memory(MemoryEnvOptions.default()) } {
         match ExecutionEnv.list_dir("/") {

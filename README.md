@@ -11,6 +11,7 @@ Blood-native building blocks for agent applications:
 - `packages/mcp` (`mcp`) — JSON-RPC 2.0 codecs and MCP client core with in-memory transport
 - `packages/js-engine` (`js_engine`) — extracted pure-Blood JS engine (MIT) with offline host shim
 - `packages/codemode` (`codemode`) — sandboxed JS tool orchestration with output/store/tool bridge
+- `packages/env` (`env`) — execution environment effect, memory layer, binary frame protocol, daemon dispatcher, and remote client
 
 ## Verify
 
