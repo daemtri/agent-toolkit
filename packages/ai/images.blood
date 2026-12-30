@@ -85,7 +85,7 @@ pub fn generate_openai_image(
                 if !encoded.is_empty() {
                     images.push(GeneratedImage {
                         data_base64: encoded,
-                        mime_type: "image/png".clone(),
+                        mime_type: "image/png",
                         revised_prompt: json_field_str(item, "revised_prompt"),
                     })
                 }
