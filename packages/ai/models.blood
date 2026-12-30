@@ -76,11 +76,20 @@ pub fn stream_simple(
     context: Context,
     options: StreamOptions,
 ) -> AssistantStream needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    stream_simple_observing(model, context, options, ignore_assistant_event)
+}
+
+pub fn stream_simple_observing(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { Transport, Auth, FauxProvider, std.sys.Clock } {
     match model.api {
-        .OpenAiCompletions => stream_openai_completions(model, context, options),
-        .OpenAiResponses => stream_openai_responses(model, context, options),
-        .AnthropicMessages => stream_anthropic_messages(model, context, options),
-        .Faux => stream_faux(model, context, options),
+        .OpenAiCompletions => stream_openai_completions_observing(model, context, options, on_event),
+        .OpenAiResponses => stream_openai_responses_observing(model, context, options, on_event),
+        .AnthropicMessages => stream_anthropic_messages_observing(model, context, options, on_event),
+        .Faux => stream_faux_observing(model, context, options, on_event),
     }
 }
 

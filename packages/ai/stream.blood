@@ -4,6 +4,23 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000
 }
 
+pub fn ignore_assistant_event(_event: AssistantEvent) {}
+
+/// Invokes `on_event` for events at indices `from..len`, returning the new
+/// emitted count. Used to turn accumulator updates into live callbacks.
+pub fn notify_events(events: Vec<AssistantEvent>, from: u64, on_event: (AssistantEvent) -> ()) -> u64 {
+    let i = from
+    let len = events.len()
+    while i < len {
+        match events.get_cloned(i) {
+            .Some(event) => on_event(event),
+            .None => (),
+        }
+        i += 1
+    }
+    i
+}
+
 pub fn json_parse(text: str) -> Option<std.json.Value> {
     let bytes = std.bytes.of_str(text)
     let parsed = try std.json.decode_value_bytes(bytes, 128)

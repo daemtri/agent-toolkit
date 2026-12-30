@@ -52,11 +52,22 @@ pub layer FauxProvider.Scripted(move script: Vec<AssistantMessage>): FauxProvide
     }
 }
 
-pub fn stream_faux(model: Model, context: Context, _options: StreamOptions) -> AssistantStream needs { FauxProvider, std.sys.Clock } {
+pub fn stream_faux(model: Model, context: Context, options: StreamOptions) -> AssistantStream needs { FauxProvider, std.sys.Clock } {
+    stream_faux_observing(model, context, options, ignore_assistant_event)
+}
+
+pub fn stream_faux_observing(
+    model: Model,
+    context: Context,
+    _options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { FauxProvider, std.sys.Clock } {
     let message = FauxProvider.respond(model, context)
     if message.stop_reason == .Error || message.stop_reason == .Aborted {
         let error_message = message.error_message ?? "faux provider error"
-        return error_stream(model, message.stop_reason, move error_message)
+        let stream = error_stream(model, message.stop_reason, move error_message)
+        let _ = notify_events(stream.events.clone(), 0, on_event)
+        return stream
     }
     let acc = StreamAccumulator.new(model)
     acc.start()
@@ -89,5 +100,7 @@ pub fn stream_faux(model: Model, context: Context, _options: StreamOptions) -> A
         }
         mut_index += 1
     }
-    acc.finish(message.stop_reason, message.usage.clone())
+    let stream = acc.finish(message.stop_reason, message.usage.clone())
+    let _ = notify_events(stream.events.clone(), 0, on_event)
+    stream
 }

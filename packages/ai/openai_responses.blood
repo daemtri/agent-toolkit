@@ -123,193 +123,263 @@ priv fn responses_usage(value: std.json.Value) -> Usage {
     usage
 }
 
-pub fn parse_openai_responses_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
-    parse_openai_responses_events(model, sse_data_events(body))
+priv struct OaiResponsesState {
+    acc: StreamAccumulator,
+    next_index: u64,
+    text_index: Option<u64>,
+    thinking_index: Option<u64>,
+    tool_indices: Map<str, u64>,
+    tool_calls_seen: bool,
+    final_usage: Option<Usage>,
+    stop_reason: StopReason,
+    error_message: Option<str>,
+    finished: bool,
+    saw_event: bool,
 }
 
-pub fn parse_openai_responses_events(model: Model, events: Vec<str>) -> AssistantStream needs { std.sys.Clock } {
+priv fn oai_responses_state_new(model: Model) -> OaiResponsesState needs { std.sys.Clock } {
     let acc = StreamAccumulator.new(model)
     acc.start()
+    OaiResponsesState {
+        acc,
+        next_index: 0,
+        text_index: .None,
+        thinking_index: .None,
+        tool_indices: Map.new(),
+        tool_calls_seen: false,
+        final_usage: .None,
+        stop_reason: .Stop,
+        error_message: .None,
+        finished: false,
+        saw_event: false,
+    }
+}
 
-    let next_index: u64 = 0
-    let text_index: Option<u64> = .None
-    let thinking_index: Option<u64> = .None
-    let tool_indices: Map<str, u64> = Map.new()
-    let tool_calls_seen = false
-    let final_usage: Option<Usage> = .None
-    let stop_reason: StopReason = .Stop
-
-    for data in events {
-        if data == "[DONE]" {
-            break
-        }
-        let .Some(value) = json_parse(data) else { continue }
-        let event_type = json_field_str(value, "type") ?? ""
-        match event_type {
-            "response.output_text.delta" => {
-                let delta = json_field_str(value, "delta") ?? ""
-                if !delta.is_empty() {
-                    if text_index is .None {
-                        let idx = next_index
-                        next_index += 1
-                        text_index = .Some(idx)
-                        acc.text_start(idx)
-                    }
-                    let idx = text_index ?? 0
-                    acc.text_delta(idx, delta)
+priv fn oai_responses_feed(mut st: OaiResponsesState, data: str) -> bool {
+    if st.finished {
+        return false
+    }
+    if data == "[DONE]" {
+        st.finished = true
+        return false
+    }
+    let .Some(value) = json_parse(data) else { return true }
+    st.saw_event = true
+    let event_type = json_field_str(value, "type") ?? ""
+    match event_type {
+        "response.output_text.delta" => {
+            let delta = json_field_str(value, "delta") ?? ""
+            if !delta.is_empty() {
+                if st.text_index is .None {
+                    let idx = st.next_index
+                    st.next_index += 1
+                    st.text_index = .Some(idx)
+                    st.acc.text_start(idx)
                 }
-            },
-            "response.output_text.done" => {
-                if text_index is .Some(idx) {
-                    acc.text_end(idx)
+                let idx = st.text_index ?? 0
+                st.acc.text_delta(idx, delta)
+            }
+        },
+        "response.output_text.done" => {
+            if st.text_index is .Some(idx) {
+                st.acc.text_end(idx)
+            }
+        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            let delta = json_field_str(value, "delta") ?? ""
+            if !delta.is_empty() {
+                if st.thinking_index is .None {
+                    let idx = st.next_index
+                    st.next_index += 1
+                    st.thinking_index = .Some(idx)
+                    st.acc.thinking_start(idx)
                 }
-            },
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                let delta = json_field_str(value, "delta") ?? ""
-                if !delta.is_empty() {
-                    if thinking_index is .None {
-                        let idx = next_index
-                        next_index += 1
-                        thinking_index = .Some(idx)
-                        acc.thinking_start(idx)
-                    }
-                    let idx = thinking_index ?? 0
-                    acc.thinking_delta(idx, delta)
-                }
-            },
-            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                if thinking_index is .Some(idx) {
-                    acc.thinking_end(idx)
-                }
-            },
-            "response.output_item.added" => {
-                match json_get(value, "item") {
-                    .Some(item) => {
-                        if json_field_str(item, "type") is .Some("function_call") {
-                            tool_calls_seen = true
-                            let item_id = json_field_str(item, "id") ?? (json_field_str(item, "call_id") ?? "")
-                            let call_id = json_field_str(item, "call_id") ?? item_id.clone()
-                            let name = json_field_str(item, "name") ?? ""
-                            let idx = next_index
-                            next_index += 1
-                            tool_indices.insert(item_id, idx)
-                            acc.tool_start(idx, call_id, name)
-                            match json_field_str(item, "arguments") {
-                                .Some(arguments) => {
-                                    if !arguments.is_empty() {
-                                        acc.tool_delta(idx, arguments)
-                                    }
-                                },
-                                .None => (),
-                            }
-                        }
-                    },
-                    .None => (),
-                }
-            },
-            "response.function_call_arguments.delta" => {
-                let item_id = json_field_str(value, "item_id") ?? ""
-                match tool_indices.lookup(item_id) {
-                    .Some(idx) => {
-                        let delta = json_field_str(value, "delta") ?? ""
-                        if !delta.is_empty() {
-                            acc.tool_delta(idx, delta)
-                        }
-                    },
-                    .None => (),
-                }
-            },
-            "response.function_call_arguments.done" => {},
-            "response.completed" | "response.incomplete" => {
-                if event_type == "response.incomplete" {
-                    stop_reason = .Length
-                }
-                match json_get(value, "response") {
-                    .Some(response) => {
-                        match json_get(response, "usage") {
-                            .Some(usage_value) => {
-                                final_usage = .Some(responses_usage(usage_value))
+                let idx = st.thinking_index ?? 0
+                st.acc.thinking_delta(idx, delta)
+            }
+        },
+        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+            if st.thinking_index is .Some(idx) {
+                st.acc.thinking_end(idx)
+            }
+        },
+        "response.output_item.added" => {
+            match json_get(value, "item") {
+                .Some(item) => {
+                    if json_field_str(item, "type") is .Some("function_call") {
+                        st.tool_calls_seen = true
+                        let item_id = json_field_str(item, "id") ?? (json_field_str(item, "call_id") ?? "")
+                        let call_id = json_field_str(item, "call_id") ?? item_id.clone()
+                        let name = json_field_str(item, "name") ?? ""
+                        let idx = st.next_index
+                        st.next_index += 1
+                        st.tool_indices.insert(item_id, idx)
+                        st.acc.tool_start(idx, call_id, name)
+                        match json_field_str(item, "arguments") {
+                            .Some(arguments) => {
+                                if !arguments.is_empty() {
+                                    st.acc.tool_delta(idx, arguments)
+                                }
                             },
                             .None => (),
                         }
-                        match json_get(response, "error") {
-                            .Some(error) => {
-                                let message = json_field_str(error, "message") ?? "OpenAI response failed"
-                                return error_stream(model, .Error, message)
-                            },
-                            .None => (),
-                        }
-                    },
-                    .None => (),
-                }
-            },
-            "response.failed" => {
-                let message = match json_get(value, "response") {
-                    .Some(response) => match json_get(response, "error") {
-                        .Some(error) => json_field_str(error, "message") ?? "OpenAI response failed",
-                        .None => "OpenAI response failed",
-                    },
+                    }
+                },
+                .None => (),
+            }
+        },
+        "response.function_call_arguments.delta" => {
+            let item_id = json_field_str(value, "item_id") ?? ""
+            match st.tool_indices.lookup(item_id) {
+                .Some(idx) => {
+                    let delta = json_field_str(value, "delta") ?? ""
+                    if !delta.is_empty() {
+                        st.acc.tool_delta(idx, delta)
+                    }
+                },
+                .None => (),
+            }
+        },
+        "response.function_call_arguments.done" => {},
+        "response.completed" | "response.incomplete" => {
+            if event_type == "response.incomplete" {
+                st.stop_reason = .Length
+            }
+            match json_get(value, "response") {
+                .Some(response) => {
+                    match json_get(response, "usage") {
+                        .Some(usage_value) => {
+                            st.final_usage = .Some(responses_usage(usage_value))
+                        },
+                        .None => (),
+                    }
+                    match json_get(response, "error") {
+                        .Some(error) => {
+                            st.error_message = .Some(json_field_str(error, "message") ?? "OpenAI response failed")
+                            st.finished = true
+                            return false
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        "response.failed" => {
+            let message = match json_get(value, "response") {
+                .Some(response) => match json_get(response, "error") {
+                    .Some(error) => json_field_str(error, "message") ?? "OpenAI response failed",
                     .None => "OpenAI response failed",
-                }
-                return error_stream(model, .Error, message)
-            },
-            "error" => {
-                let message = match json_get(value, "error") {
-                    .Some(error) => json_field_str(error, "message") ?? "OpenAI stream error",
-                    .None => json_field_str(value, "message") ?? "OpenAI stream error",
-                }
-                return error_stream(model, .Error, message)
-            },
-            _ => (),
-        }
+                },
+                .None => "OpenAI response failed",
+            }
+            st.error_message = .Some(message)
+            st.finished = true
+            return false
+        },
+        "error" => {
+            let message = match json_get(value, "error") {
+                .Some(error) => json_field_str(error, "message") ?? "OpenAI stream error",
+                .None => json_field_str(value, "message") ?? "OpenAI stream error",
+            }
+            st.error_message = .Some(message)
+            st.finished = true
+            return false
+        },
+        _ => (),
     }
+    true
+}
 
-    if thinking_index is .Some(idx) {
-        acc.thinking_end(idx)
+priv fn oai_responses_finish(model: Model, move st: OaiResponsesState) -> AssistantStream needs { std.sys.Clock } {
+    if st.error_message is .Some(message) {
+        let error_text = message.clone()
+        return st.acc.finish_error(.Error, move error_text)
     }
-    if text_index is .Some(idx) {
-        acc.text_end(idx)
+    if !st.saw_event {
+        let empty_message = "provider returned no SSE events"
+        return st.acc.finish_error(.Error, move empty_message)
     }
-    let content_len = acc.partial.content.len()
+    if st.thinking_index is .Some(idx) {
+        st.acc.thinking_end(idx)
+    }
+    if st.text_index is .Some(idx) {
+        st.acc.text_end(idx)
+    }
+    let content_len = st.acc.partial.content.len()
     let i = 0u64
     while i < content_len {
-        match acc.partial.content.get_cloned(i) {
+        match st.acc.partial.content.get_cloned(i) {
             .Some(.ToolCall { call }) => {
-                acc.tool_end(i, call)
+                st.acc.tool_end(i, call)
             },
             _ => (),
         }
         i += 1
     }
-    let final_stop: StopReason = if tool_calls_seen && stop_reason == .Stop { StopReason.ToolUse } else { stop_reason }
-    let raw_usage = final_usage ?? Usage.empty()
+    let final_stop: StopReason = if st.tool_calls_seen && st.stop_reason == .Stop { StopReason.ToolUse } else { st.stop_reason }
+    let raw_usage = st.final_usage ?? Usage.empty()
     let usage = Usage.estimated_cost(move raw_usage, model)
-    acc.finish(final_stop, move usage)
+    st.acc.finish(final_stop, move usage)
 }
 
+pub fn parse_openai_responses_events(model: Model, events: Vec<str>) -> AssistantStream needs { std.sys.Clock } {
+    let state = oai_responses_state_new(model)
+    for data in events {
+        if !oai_responses_feed(mut state, data) {
+            break
+        }
+    }
+    oai_responses_finish(model, move state)
+}
+
+pub fn parse_openai_responses_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
+    parse_openai_responses_events(model, sse_data_events(body))
+}
+
+pub fn stream_openai_responses_observing(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_openai_responses_request(model, context, options, api_key)
+    let events: Vec<str> = Vec.new()
+    let response_result = try Transport.stream_sse(request, |data: str| -> bool {
+        events.push(data.clone())
+        true
+    })
+    let stream = match response_result {
+        .Err(error) => error_stream(model, .Error, error.message),
+        .Ok(response) => {
+            if response.status < 200 || response.status >= 300 {
+                let message = provider_error_message(response.status, response.body)
+                error_stream(model, .Error, move message)
+            } else if events.is_empty() {
+                error_stream(model, .Error, "provider returned no SSE events")
+            } else {
+                parse_openai_responses_events(model, events)
+            }
+        },
+    }
+    let final_events = stream.events.clone()
+    let i = 0u64
+    while i < final_events.len() {
+        match final_events.get_cloned(i) {
+            .Some(event) => on_event(event),
+            .None => (),
+        }
+        i += 1
+    }
+    stream
+}
 pub fn stream_openai_responses(
     model: Model,
     context: Context,
     options: StreamOptions,
 ) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
-    let api_key = resolve_api_key(model, options)
-    let request = build_openai_responses_request(model, context, options, api_key)
-    let events: Vec<str> = Vec.new()
-    let response = match try Transport.stream_sse(request, |data: str| -> bool {
-        events.push(data.clone())
-        true
-    }) {
-        .Ok(value) => value,
-        .Err(error) => return error_stream(model, .Error, error.message),
-    }
-    if response.status < 200 || response.status >= 300 {
-        let message = provider_error_message(response.status, response.body)
-        return error_stream(model, .Error, move message)
-    }
-    if events.is_empty() {
-        return error_stream(model, .Error, "provider returned no SSE events")
-    }
-    parse_openai_responses_events(model, events)
+    stream_openai_responses_observing(model, context, options, ignore_assistant_event)
 }
 
 pub fn complete_openai_responses(
