@@ -5,11 +5,15 @@ priv fn bridge_api(spec: agent_core.ModelSpec) -> Api {
         "openai-responses" => .OpenAiResponses,
         "anthropic-messages" => .AnthropicMessages,
         "openai-completions" => .OpenAiCompletions,
+        "google-generative" => .GoogleGenerative,
+        "azure-openai-responses" => .AzureOpenAiResponses,
         "faux" => .Faux,
         _ => {
             match spec.provider {
                 "openai" => .OpenAiResponses,
                 "anthropic" => .AnthropicMessages,
+                "google" => .GoogleGenerative,
+                "azure" => .AzureOpenAiResponses,
                 "faux" => .Faux,
                 _ => .OpenAiCompletions,
             }

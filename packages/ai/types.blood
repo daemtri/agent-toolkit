@@ -18,6 +18,8 @@ pub enum Api {
     OpenAiCompletions,
     OpenAiResponses,
     AnthropicMessages,
+    GoogleGenerative,
+    AzureOpenAiResponses,
     Faux,
 }
 

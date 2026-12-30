@@ -535,3 +535,69 @@ test "observing API delivers assistant events in protocol order" {
         assert stream.message.stop_reason == .Stop
     }
 }
+test "google generative parses text usage and tool calls" {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hel\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6}}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    let model = t_model("google", "gemini-2.5-flash", .GoogleGenerative)
+    provide {
+        Transport.Faux(move responses),
+        Auth.Static([("google", "sk-google")]),
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("hi"), StreamOptions.default())
+        assert stream.message.stop_reason == .Stop
+        assert content_text(stream.message.content.clone()) == "hello"
+        assert stream.message.usage.input == 4
+        assert stream.message.usage.output == 2
+        let requests = TransportProbe.requests()
+        assert requests[0].url.contains("models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+        assert header_value(requests[0].headers.clone(), "x-goog-api-key") is .Some("sk-google")
+        assert requests[0].body.contains("contents")
+        assert requests[0].body.contains("generationConfig")
+    }
+}
+
+test "google generative parses function calls" {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"x\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1,\"totalTokenCount\":4}}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    let model = t_model("google", "gemini-2.5-flash", .GoogleGenerative)
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("find"), StreamOptions.default())
+        assert stream.message.stop_reason == .ToolUse
+        match t_tool_call_of(stream.message.clone()) {
+            .Some(call) => {
+                assert call.name == "lookup"
+                assert call.arguments_json == "{\"q\":\"x\"}"
+            },
+            .None => fail AiError.new("missing google function call"),
+        }
+    }
+}
+
+test "azure responses request uses deployment endpoint and api-key header" {
+    let model = t_model("azure", "gpt-4o-mini", .AzureOpenAiResponses)
+    model.base_url = "https://res.openai.azure.com"
+    let request = build_azure_responses_request(model, t_context("hi"), StreamOptions.default(), .Some("sk-az"))
+    assert request.url == "https://res.openai.azure.com/openai/responses?api-version=2025-04-01-preview"
+    assert header_value(request.headers.clone(), "api-key") is .Some("sk-az")
+    assert request.body.contains("\"model\":\"gpt-4o-mini\"")
+}
+
+test "openai compatible provider builds custom base url models" {
+    let ids: Vec<str> = Vec.new()
+    ids.push("llama3")
+    ids.push("qwen2.5")
+    let provider = openai_compatible_provider("local", "http://127.0.0.1:11434/v1", move ids)
+    assert provider.name == "local"
+    assert provider.models.len() == 2
+    assert provider.models[0].base_url == "http://127.0.0.1:11434/v1"
+    assert provider.models[0].api == .OpenAiCompletions
+}

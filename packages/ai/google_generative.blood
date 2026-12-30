@@ -1,0 +1,365 @@
+namespace ai
+
+priv fn google_content_parts_json(content: Vec<Content>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => parts.push("{\"text\":${json_quote(text)}}"),
+            .Thinking { .. } => (),
+            .ToolCall { call } => {
+                let args = if call.arguments_json.trim().is_empty() { "{}" } else { call.arguments_json.clone() }
+                parts.push("{\"functionCall\":{\"name\":${json_quote(call.name)},\"args\":${args}}}")
+            },
+            .Image { data, mime_type } => {
+                parts.push("{\"inlineData\":{\"mimeType\":${json_quote(mime_type)},\"data\":${json_quote(data)}}}")
+            },
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn google_contents_json(context: Context) -> str {
+    let items: Vec<str> = Vec.new()
+    for message in context.messages {
+        match message {
+            .System(_) => (),
+            .User(user) => {
+                let parts = google_content_parts_json(user.content)
+                items.push("{\"role\":\"user\",\"parts\":[${parts}]}")
+            },
+            .Assistant(assistant) => {
+                let parts = google_content_parts_json(assistant.content)
+                items.push("{\"role\":\"model\",\"parts\":[${parts}]}")
+            },
+            .ToolResult(result) => {
+                let text = content_text(result.content)
+                let response_key = if result.is_error { "error" } else { "result" }
+                items.push("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":${json_quote(result.tool_name)},\"response\":{\"${response_key}\":${json_quote(text)}}}}]}")
+            },
+        }
+    }
+    std.text.join(items, ",")
+}
+
+priv fn google_system_json(context: Context) -> str {
+    let parts: Vec<str> = Vec.new()
+    match context.system_prompt {
+        .Some(system) => {
+            if !system.is_empty() {
+                parts.push("{\"text\":${json_quote(system)}}")
+            }
+        },
+        .None => (),
+    }
+    for message in context.messages {
+        match message {
+            .System(system) => {
+                if !system.content.is_empty() {
+                    parts.push("{\"text\":${json_quote(system.content)}}")
+                }
+            },
+            _ => (),
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn google_tools_json(tools: Vec<Tool>) -> str {
+    let declarations: Vec<str> = Vec.new()
+    for tool in tools {
+        declarations.push("{\"name\":${json_quote(tool.name)},\"description\":${json_quote(tool.description)},\"parameters\":${tool.parameters_json}}")
+    }
+    "{\"functionDeclarations\":[${std.text.join(declarations, ",")}]}"
+}
+
+pub fn build_google_generative_request(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let base = if model.base_url.is_empty() { "https://generativelanguage.googleapis.com/v1beta" } else { model.base_url.trim() }
+    let path = "models/${model.id}:streamGenerateContent?alt=sse"
+    let url = join_url(base, path)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    match api_key {
+        .Some(key) => headers.push(("x-goog-api-key", key.clone())),
+        .None => (),
+    }
+    for header in options.headers {
+        headers.push(header.clone())
+    }
+
+    let body = ""
+    body.push("{\"contents\":[${google_contents_json(context)}]")
+    let system = google_system_json(context)
+    if !system.is_empty() {
+        body.push(",\"systemInstruction\":{\"parts\":[${system}]}")
+    }
+    if !context.tools.is_empty() {
+        body.push(",\"tools\":[${google_tools_json(context.tools)}]")
+    }
+    body.push(",\"generationConfig\":{")
+    let config_first = true
+    match options.temperature {
+        .Some(value) => {
+            body.push("\"temperature\":${value}")
+            config_first = false
+        },
+        .None => (),
+    }
+    match options.max_tokens {
+        .Some(value) => {
+            if !config_first { body.push(",") }
+            body.push("\"maxOutputTokens\":${value}")
+            config_first = false
+        },
+        .None => (),
+    }
+    match options.reasoning {
+        .Some(level) => {
+            if level != .Off {
+                let budget = options.thinking_budget ?? thinking_budget_for(level)
+                if !config_first { body.push(",") }
+                body.push("\"thinkingConfig\":{\"thinkingBudget\":${budget}}")
+                config_first = false
+            }
+        },
+        .None => (),
+    }
+    let _ = config_first
+    body.push("}}")
+    TransportRequest.post(move url, move headers, move body)
+}
+
+priv fn google_stop_reason(reason: str) -> StopReason {
+    match reason {
+        "MAX_TOKENS" => .Length,
+        _ => .Stop,
+    }
+}
+
+priv struct GoogleState {
+    acc: StreamAccumulator,
+    next_index: u64,
+    text_index: Option<u64>,
+    thinking_index: Option<u64>,
+    tool_count: u64,
+    saw_tool: bool,
+    final_usage: Option<Usage>,
+    stop_reason: StopReason,
+    error_message: Option<str>,
+    finished: bool,
+    saw_event: bool,
+}
+
+priv fn google_state_new(model: Model) -> GoogleState needs { std.sys.Clock } {
+    let acc = StreamAccumulator.new(model)
+    acc.start()
+    GoogleState {
+        acc,
+        next_index: 0,
+        text_index: .None,
+        thinking_index: .None,
+        tool_count: 0,
+        saw_tool: false,
+        final_usage: .None,
+        stop_reason: .Stop,
+        error_message: .None,
+        finished: false,
+        saw_event: false,
+    }
+}
+
+priv fn google_usage(value: std.json.Value) -> Usage {
+    let usage = Usage.empty()
+    usage.input = json_field_u64(value, "promptTokenCount") ?? 0
+    usage.output = json_field_u64(value, "candidatesTokenCount") ?? 0
+    usage.total_tokens = json_field_u64(value, "totalTokenCount") ?? 0
+    usage.cache_read = json_field_u64(value, "cachedContentTokenCount") ?? 0
+    usage
+}
+
+priv fn google_feed(mut st: GoogleState, data: str) -> bool {
+    if st.finished {
+        return false
+    }
+    if data == "[DONE]" {
+        st.finished = true
+        return false
+    }
+    let .Some(value) = json_parse(data) else { return true }
+    st.saw_event = true
+    if json_get(value, "error") is .Some(error) {
+        st.error_message = .Some(json_field_str(error, "message") ?? "Gemini stream error")
+        st.finished = true
+        return false
+    }
+    if json_get(value, "usageMetadata") is .Some(usage_value) {
+        st.final_usage = .Some(google_usage(usage_value))
+    }
+    let .Some(candidates) = json_get(value, "candidates") else { return true }
+    let .Some(candidate) = json_at(candidates, 0) else { return true }
+    if json_field_str(candidate, "finishReason") is .Some(reason) {
+        st.stop_reason = google_stop_reason(reason)
+    }
+    let .Some(content) = json_get(candidate, "content") else { return true }
+    let .Some(parts) = json_get(content, "parts") else { return true }
+    let i = 0u64
+    let more = true
+    while more {
+        match json_at(parts, i) {
+            .Some(part) => {
+                if json_get(part, "functionCall") is .Some(function_call) {
+                    st.saw_tool = true
+                    let name = json_field_str(function_call, "name") ?? ""
+                    let args_json = match json_get(function_call, "args") {
+                        .Some(args) => args.encode(),
+                        .None => "{}",
+                    }
+                    let call_id = "call_${st.tool_count}"
+                    st.tool_count += 1
+                    let idx = st.next_index
+                    st.next_index += 1
+                    st.acc.tool_start(idx, call_id.clone(), name.clone())
+                    if !args_json.is_empty() {
+                        st.acc.tool_delta(idx, args_json.clone())
+                    }
+                    st.acc.tool_end(idx, ToolCall { id: call_id, name, arguments_json: args_json })
+                } else {
+                    match json_field_str(part, "text") {
+                        .Some(text) => {
+                            let thought = json_field_bool(part, "thought") ?? false
+                            if thought {
+                                if st.thinking_index is .None {
+                                    let idx = st.next_index
+                                    st.next_index += 1
+                                    st.thinking_index = .Some(idx)
+                                    st.acc.thinking_start(idx)
+                                }
+                                let idx = st.thinking_index ?? 0
+                                st.acc.thinking_delta(idx, text)
+                            } else {
+                                if st.text_index is .None {
+                                    let idx = st.next_index
+                                    st.next_index += 1
+                                    st.text_index = .Some(idx)
+                                    st.acc.text_start(idx)
+                                }
+                                let idx = st.text_index ?? 0
+                                st.acc.text_delta(idx, text)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                i += 1
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    true
+}
+
+priv fn google_finish(model: Model, move st: GoogleState) -> AssistantStream needs { std.sys.Clock } {
+    if st.error_message is .Some(message) {
+        let error_text = message.clone()
+        return st.acc.finish_error(.Error, move error_text)
+    }
+    if !st.saw_event {
+        let empty_message = "provider returned no SSE events"
+        return st.acc.finish_error(.Error, move empty_message)
+    }
+    if st.thinking_index is .Some(idx) {
+        st.acc.thinking_end(idx)
+    }
+    if st.text_index is .Some(idx) {
+        st.acc.text_end(idx)
+    }
+    let final_stop: StopReason = if st.saw_tool && st.stop_reason == .Stop { StopReason.ToolUse } else { st.stop_reason }
+    let raw_usage = st.final_usage ?? Usage.empty()
+    let usage = Usage.estimated_cost(move raw_usage, model)
+    st.acc.finish(final_stop, move usage)
+}
+
+pub fn parse_google_generative_events(model: Model, events: Vec<str>) -> AssistantStream needs { std.sys.Clock } {
+    let state = google_state_new(model)
+    for data in events {
+        if !google_feed(mut state, data) {
+            break
+        }
+    }
+    google_finish(model, move state)
+}
+
+pub fn stream_google_generative_observing(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_google_generative_request(model, context, options, api_key)
+    let states: Vec<GoogleState> = Vec.new()
+    states.push(google_state_new(model))
+    let cursor: Vec<u64> = Vec.new()
+    cursor.push(0)
+
+    let response_result = try Transport.stream_sse(request, |data: str| -> bool {
+        let go = google_feed(mut states[0], data)
+        let total = states[0].acc.events.len()
+        while cursor[0] < total {
+            match states[0].acc.events.get_cloned(cursor[0]) {
+                .Some(event) => on_event(event),
+                .None => (),
+            }
+            cursor[0] += 1
+        }
+        go
+    })
+
+    match response_result {
+        .Err(error) => {
+            states[0].error_message = .Some(error.message)
+        },
+        .Ok(response) => {
+            if response.status < 200 || response.status >= 300 {
+                states[0].error_message = .Some(provider_error_message(response.status, response.body))
+            }
+        },
+    }
+
+    let .Some(finished_state) = states.try_remove(0) else {
+        return error_stream(model, .Error, "missing model stream state")
+    }
+    let stream = google_finish(model, move finished_state)
+    let total = stream.events.len()
+    while cursor[0] < total {
+        match stream.events.get_cloned(cursor[0]) {
+            .Some(event) => on_event(event),
+            .None => (),
+        }
+        cursor[0] += 1
+    }
+    stream
+}
+
+pub fn stream_google_generative(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    stream_google_generative_observing(model, context, options, ignore_assistant_event)
+}
+
+pub fn complete_google_generative(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
+    let stream = stream_google_generative(model, context, options)
+    stream.result()
+}

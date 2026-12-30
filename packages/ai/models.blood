@@ -89,6 +89,8 @@ pub fn stream_simple_observing(
         .OpenAiCompletions => stream_openai_completions_observing(model, context, options, on_event),
         .OpenAiResponses => stream_openai_responses_observing(model, context, options, on_event),
         .AnthropicMessages => stream_anthropic_messages_observing(model, context, options, on_event),
+        .GoogleGenerative => stream_google_generative_observing(model, context, options, on_event),
+        .AzureOpenAiResponses => stream_azure_responses_observing(model, context, options, on_event),
         .Faux => stream_faux_observing(model, context, options, on_event),
     }
 }
@@ -156,10 +158,29 @@ pub fn openrouter_provider() -> Provider {
     Provider.new("openrouter", move models)
 }
 
+pub fn google_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("google", "gemini-2.5-flash", .GoogleGenerative, "https://generativelanguage.googleapis.com/v1beta", 1_000_000, 65_536, 0.30, 2.50, 0.075, 0.0, true))
+    models.push(catalog_model("google", "gemini-2.5-pro", .GoogleGenerative, "https://generativelanguage.googleapis.com/v1beta", 1_000_000, 65_536, 1.25, 10.0, 0.3125, 0.0, true))
+    Provider.new("google", move models)
+}
+
 pub fn faux_provider() -> Provider {
     let models: Vec<Model> = Vec.new()
     models.push(catalog_model("faux", "faux-echo", .Faux, "", 128_000, 4096, 0.0, 0.0, 0.0, 0.0, false))
     Provider.new("faux", move models)
+}
+
+/// Builds a provider for an OpenAI-compatible endpoint (Ollama, vLLM, LM
+/// Studio, a proxy gateway, etc.).
+pub fn openai_compatible_provider(move provider: str, move base_url: str, move model_ids: Vec<str>) -> Provider {
+    let models: Vec<Model> = Vec.new()
+    for model_id in move model_ids {
+        let model = Model.new(provider.clone(), model_id, .OpenAiCompletions)
+        model.base_url = base_url.clone()
+        models.push(model)
+    }
+    Provider.new(move provider, move models)
 }
 
 pub fn builtin_models() -> Models {
@@ -168,6 +189,7 @@ pub fn builtin_models() -> Models {
     models.add_provider(anthropic_provider())
     models.add_provider(deepseek_provider())
     models.add_provider(openrouter_provider())
+    models.add_provider(google_provider())
     models.add_provider(faux_provider())
     models
 }

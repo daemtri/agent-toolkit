@@ -24,8 +24,12 @@ Included:
   - `openai-completions`
   - `openai-responses`
   - `anthropic-messages`
-- `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `faux`
-  provider catalogs and `stream_simple` / `complete_simple`
+  - `google-generative` (Gemini `streamGenerateContent`)
+  - `azure-openai-responses` (`api-key` + `/openai/responses`)
+- `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `google`,
+  `faux` provider catalogs and `stream_simple` / `complete_simple`
+- `openai_compatible_provider(name, base_url, model_ids)` helper for
+  Ollama/vLLM/LM Studio/proxy endpoints
 - `agent_core` adapter layer `ai.ModelBridge` implementing
   `agent_core.Model` (with tool calls, thinking, usage, and streaming deltas)
 

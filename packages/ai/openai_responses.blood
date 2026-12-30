@@ -337,14 +337,33 @@ pub fn parse_openai_responses_sse(model: Model, body: str) -> AssistantStream ne
     parse_openai_responses_events(model, sse_data_events(body))
 }
 
-pub fn stream_openai_responses_observing(
+pub fn build_azure_responses_request(
     model: Model,
     context: Context,
     options: StreamOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let generic = build_openai_responses_request(model, context, options, .None)
+    let base = model.base_url.trim()
+    let path = "openai/responses?api-version=2025-04-01-preview"
+    let url = join_url(base, path)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    match api_key {
+        .Some(key) => headers.push(("api-key", key.clone())),
+        .None => (),
+    }
+    for header in options.headers {
+        headers.push(header.clone())
+    }
+    TransportRequest.post(move url, move headers, move generic.body)
+}
+
+priv fn stream_responses_request_observing(
+    model: Model,
+    request: TransportRequest,
     on_event: (AssistantEvent) -> (),
-) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
-    let api_key = resolve_api_key(model, options)
-    let request = build_openai_responses_request(model, context, options, api_key)
+) -> AssistantStream needs { Transport, std.sys.Clock } {
     let states: Vec<OaiResponsesState> = Vec.new()
     states.push(oai_responses_state_new(model))
     let cursor: Vec<u64> = Vec.new()
@@ -388,6 +407,29 @@ pub fn stream_openai_responses_observing(
     }
     stream
 }
+
+pub fn stream_openai_responses_observing(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_openai_responses_request(model, context, options, api_key)
+    stream_responses_request_observing(model, request, on_event)
+}
+
+pub fn stream_azure_responses_observing(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    on_event: (AssistantEvent) -> (),
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_azure_responses_request(model, context, options, api_key)
+    stream_responses_request_observing(model, request, on_event)
+}
+
 pub fn stream_openai_responses(
     model: Model,
     context: Context,
@@ -402,5 +444,22 @@ pub fn complete_openai_responses(
     options: StreamOptions,
 ) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
     let stream = stream_openai_responses(model, context, options)
+    stream.result()
+}
+
+pub fn stream_azure_responses(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    stream_azure_responses_observing(model, context, options, ignore_assistant_event)
+}
+
+pub fn complete_azure_responses(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
+    let stream = stream_azure_responses(model, context, options)
     stream.result()
 }
