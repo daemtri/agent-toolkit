@@ -499,3 +499,39 @@ test "custom model catalog exposes base url and model metadata" {
         assert ModelCatalog.resolve("custom", "missing") is .None
     }
 }
+priv fn event_name(event: AssistantEvent) -> str {
+    match event {
+        .Start { .. } => "start",
+        .TextStart { .. } => "text_start",
+        .TextDelta { .. } => "text_delta",
+        .TextEnd { .. } => "text_end",
+        .ThinkingStart { .. } => "thinking_start",
+        .ThinkingDelta { .. } => "thinking_delta",
+        .ThinkingEnd { .. } => "thinking_end",
+        .ToolCallStart { .. } => "toolcall_start",
+        .ToolCallDelta { .. } => "toolcall_delta",
+        .ToolCallEnd { .. } => "toolcall_end",
+        .Done { .. } => "done",
+        .Error { .. } => "error",
+    }
+}
+
+test "observing API delivers assistant events in protocol order" {
+    let model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let seen: Vec<str> = Vec.new()
+        let stream = stream_simple_observing(model.clone(), t_context("hi"), StreamOptions.default(), |event: AssistantEvent| {
+            seen.push(event_name(event))
+        })
+        assert seen == ["start", "text_start", "text_delta", "text_end", "done"]
+        assert stream.message.stop_reason == .Stop
+    }
+}

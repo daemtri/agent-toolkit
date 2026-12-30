@@ -332,32 +332,46 @@ pub fn stream_anthropic_messages_observing(
 ) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
     let api_key = resolve_api_key(model, options)
     let request = build_anthropic_messages_request(model, context, options, api_key)
-    let events: Vec<str> = Vec.new()
+    let states: Vec<AnthropicState> = Vec.new()
+    states.push(anthropic_state_new(model))
+    let cursor: Vec<u64> = Vec.new()
+    cursor.push(0)
+
     let response_result = try Transport.stream_sse(request, |data: str| -> bool {
-        events.push(data.clone())
-        true
+        let go = anthropic_feed(mut states[0], data)
+        let total = states[0].acc.events.len()
+        while cursor[0] < total {
+            match states[0].acc.events.get_cloned(cursor[0]) {
+                .Some(event) => on_event(event),
+                .None => (),
+            }
+            cursor[0] += 1
+        }
+        go
     })
-    let stream = match response_result {
-        .Err(error) => error_stream(model, .Error, error.message),
+
+    match response_result {
+        .Err(error) => {
+            states[0].error_message = .Some(error.message)
+        },
         .Ok(response) => {
             if response.status < 200 || response.status >= 300 {
-                let message = provider_error_message(response.status, response.body)
-                error_stream(model, .Error, move message)
-            } else if events.is_empty() {
-                error_stream(model, .Error, "provider returned no SSE events")
-            } else {
-                parse_anthropic_messages_events(model, events)
+                states[0].error_message = .Some(provider_error_message(response.status, response.body))
             }
         },
     }
-    let final_events = stream.events.clone()
-    let i = 0u64
-    while i < final_events.len() {
-        match final_events.get_cloned(i) {
+
+    let .Some(finished_state) = states.try_remove(0) else {
+        return error_stream(model, .Error, "missing model stream state")
+    }
+    let stream = anthropic_finish(model, move finished_state)
+    let total = stream.events.len()
+    while cursor[0] < total {
+        match stream.events.get_cloned(cursor[0]) {
             .Some(event) => on_event(event),
             .None => (),
         }
-        i += 1
+        cursor[0] += 1
     }
     stream
 }

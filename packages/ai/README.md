@@ -75,11 +75,20 @@ provide {
 
 For cleartext local testing use
 `Transport.Http(http.StreamConfig { allow_http: true, allow_private_ips: true })`.
-`Transport.stream_sse` delivers SSE `data` payloads as they arrive; provider
-helpers currently collect those payloads and emit their parsed `AssistantEvent`
-sequence after the response finishes. A manual local HTTP/SSE smoke test was
-run against a Python SSE server (not kept in the automated suite because it
-needs an external process).
+`Transport.stream_sse` delivers SSE `data` payloads as they arrive, and the
+provider parser state machines emit `AssistantEvent`s through the observing API
+as each payload is processed:
+
+```blood
+let stream = stream_simple_observing(model, context, options, |event: AssistantEvent| {
+    // start / text_delta / toolcall_delta / done ... arrive live
+})
+```
+
+`stream_simple` remains the buffered convenience form and returns the completed
+`AssistantStream`. A manual local HTTP/SSE smoke test was run against a Python
+SSE server (not kept in the automated suite because it needs an external
+process).
 
 Provider protocol is selected by `Model.api`:
 
