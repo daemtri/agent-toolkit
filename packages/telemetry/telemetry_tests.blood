@@ -1,0 +1,72 @@
+namespace telemetry
+
+test "telemetry memory records spans with parent and duration" {
+    provide { Telemetry.Memory } {
+        assert Telemetry.len() == 0
+        let root = TelemetrySpan.new("trace-1", "span-1", "agent.run", 100)
+        root.attributes.push(("agent_id", "7"))
+        Telemetry.record_span(root)
+
+        let child = TelemetrySpan.child("trace-1", "span-2", "span-1", "tool.execute", 110)
+        child.attributes.push(("tool", "read_file"))
+        TelemetrySpan.finish(mut child, 160, "ok")
+        Telemetry.record_span(child)
+
+        assert Telemetry.len() == 2
+        let spans = Telemetry.spans()
+        assert spans.len() == 2
+        assert spans[0].parent_span_id is .None
+        assert spans[0].duration_ms() is .None
+        assert spans[1].parent_span_id is .Some("span-1")
+        assert spans[1].status == "ok"
+        assert spans[1].attributes[0].0 == "tool"
+        assert spans[1].attributes[0].1 == "read_file"
+        assert (spans[1].duration_ms() ?? 0) == 50
+
+        match Telemetry.span("span-2") {
+            .Some(found) => {
+                assert found.name == "tool.execute"
+                assert (found.end_ms ?? 0) == 160
+            },
+            .None => assert false,
+        }
+        assert Telemetry.span("missing") is .None
+        Telemetry.clear()
+        assert Telemetry.len() == 0
+    }
+}
+
+test "metrics memory records counters gauges and histograms" {
+    provide { Metrics.Memory } {
+        assert Metrics.count("requests") == 0
+        assert Metrics.sum("requests") == 0.0
+        assert Metrics.latest("requests") is .None
+
+        let first = MetricPoint.new("requests", .Counter, 1.0, 100)
+        first.attributes.push(("route", "/chat"))
+        Metrics.record(first)
+        Metrics.record(MetricPoint.new("requests", .Counter, 2.0, 101))
+        Metrics.record(MetricPoint.new("latency", .Histogram, 0.25, 102))
+        Metrics.record(MetricPoint.new("queue_depth", .Gauge, 5.0, 103))
+        Metrics.record(MetricPoint.new("queue_depth", .Gauge, 3.0, 104))
+
+        assert Metrics.count("requests") == 2
+        assert Metrics.sum("requests") == 3.0
+        assert (Metrics.latest("requests") ?? 0.0) == 2.0
+        assert Metrics.count("latency") == 1
+        assert Metrics.sum("latency") == 0.25
+        assert (Metrics.latest("queue_depth") ?? 0.0) == 3.0
+
+        let points = Metrics.points()
+        assert points.len() == 5
+        assert points[0].attributes[0].0 == "route"
+        assert points[0].attributes[0].1 == "/chat"
+        assert points[0].kind == .Counter
+        assert points[2].kind == .Histogram
+        assert points[3].kind == .Gauge
+
+        Metrics.clear()
+        assert Metrics.points().is_empty()
+        assert Metrics.count("requests") == 0
+    }
+}

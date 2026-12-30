@@ -1,0 +1,221 @@
+namespace telemetry
+
+/// A completed or in-flight tracing span.
+pub struct TelemetrySpan {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub name: str,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub status: str,
+    pub attributes: Vec<(str, str)>,
+}
+
+pub fn TelemetrySpan.new(
+    move trace_id: str,
+    move span_id: str,
+    move name: str,
+    start_ms: u64,
+) -> TelemetrySpan {
+    TelemetrySpan {
+        trace_id,
+        span_id,
+        parent_span_id: .None,
+        name,
+        start_ms,
+        end_ms: .None,
+        status: "unset",
+        attributes: Vec.new(),
+    }
+}
+
+pub fn TelemetrySpan.child(
+    move trace_id: str,
+    move span_id: str,
+    move parent_span_id: str,
+    move name: str,
+    start_ms: u64,
+) -> TelemetrySpan {
+    let span = TelemetrySpan.new(move trace_id, move span_id, move name, start_ms)
+    span.parent_span_id = .Some(parent_span_id)
+    span
+}
+
+pub fn TelemetrySpan.finish(mut span: TelemetrySpan, end_ms: u64, move status: str) {
+    span.end_ms = .Some(end_ms)
+    span.status = status
+}
+
+pub fn TelemetrySpan.duration_ms(span: TelemetrySpan) -> Option<u64> {
+    match span.end_ms {
+        .Some(end_ms) => {
+            if end_ms >= span.start_ms {
+                .Some(end_ms - span.start_ms)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub service Telemetry {
+    fn record_span(span: TelemetrySpan);
+    fn spans() -> Vec<TelemetrySpan>;
+    fn span(span_id: str) -> Option<TelemetrySpan>;
+    fn len() -> u64;
+    fn clear();
+}
+
+priv fn telemetry_memory_state_new() -> std.sync.Mutex<Vec<TelemetrySpan>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+pub layer Telemetry.Memory: Telemetry {
+    let state: std.sync.Mutex<Vec<TelemetrySpan>> = telemetry_memory_state_new()
+
+    fn record_span(span: TelemetrySpan) {
+        std.sync.Mutex.with<Vec<TelemetrySpan>, ()>(state, |mut spans: Vec<TelemetrySpan>| {
+            spans.push(span.clone())
+        })
+    }
+
+    fn spans() -> Vec<TelemetrySpan> {
+        std.sync.Mutex.with<Vec<TelemetrySpan>, Vec<TelemetrySpan>>(state, |mut spans: Vec<TelemetrySpan>| -> Vec<TelemetrySpan> {
+            spans.clone()
+        })
+    }
+
+    fn span(span_id: str) -> Option<TelemetrySpan> {
+        std.sync.Mutex.with<Vec<TelemetrySpan>, Option<TelemetrySpan>>(state, |mut spans: Vec<TelemetrySpan>| -> Option<TelemetrySpan> {
+            let i = 0u64
+            while i < spans.len() {
+                if spans[i].span_id == span_id {
+                    return .Some(spans[i].clone())
+                }
+                i += 1
+            }
+            .None
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<Vec<TelemetrySpan>, u64>(state, |mut spans: Vec<TelemetrySpan>| -> u64 {
+            spans.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<TelemetrySpan>, ()>(state, |mut spans: Vec<TelemetrySpan>| {
+            spans.clear()
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+pub struct MetricPoint {
+    pub name: str,
+    pub kind: MetricKind,
+    pub value: f64,
+    pub attributes: Vec<(str, str)>,
+    pub timestamp_ms: u64,
+}
+
+pub fn MetricPoint.new(
+    move name: str,
+    kind: MetricKind,
+    value: f64,
+    timestamp_ms: u64,
+) -> MetricPoint {
+    MetricPoint {
+        name,
+        kind,
+        value,
+        attributes: Vec.new(),
+        timestamp_ms,
+    }
+}
+
+pub service Metrics {
+    fn record(point: MetricPoint);
+    fn points() -> Vec<MetricPoint>;
+    fn count(name: str) -> u64;
+    fn sum(name: str) -> f64;
+    fn latest(name: str) -> Option<f64>;
+    fn clear();
+}
+
+priv fn metrics_memory_state_new() -> std.sync.Mutex<Vec<MetricPoint>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+pub layer Metrics.Memory: Metrics {
+    let state: std.sync.Mutex<Vec<MetricPoint>> = metrics_memory_state_new()
+
+    fn record(point: MetricPoint) {
+        std.sync.Mutex.with<Vec<MetricPoint>, ()>(state, |mut points: Vec<MetricPoint>| {
+            points.push(point.clone())
+        })
+    }
+
+    fn points() -> Vec<MetricPoint> {
+        std.sync.Mutex.with<Vec<MetricPoint>, Vec<MetricPoint>>(state, |mut points: Vec<MetricPoint>| -> Vec<MetricPoint> {
+            points.clone()
+        })
+    }
+
+    fn count(name: str) -> u64 {
+        std.sync.Mutex.with<Vec<MetricPoint>, u64>(state, |mut points: Vec<MetricPoint>| -> u64 {
+            let found = 0u64
+            let i = 0u64
+            while i < points.len() {
+                if points[i].name == name {
+                    found += 1
+                }
+                i += 1
+            }
+            found
+        })
+    }
+
+    fn sum(name: str) -> f64 {
+        std.sync.Mutex.with<Vec<MetricPoint>, f64>(state, |mut points: Vec<MetricPoint>| -> f64 {
+            let total = 0.0
+            let i = 0u64
+            while i < points.len() {
+                if points[i].name == name {
+                    total += points[i].value
+                }
+                i += 1
+            }
+            total
+        })
+    }
+
+    fn latest(name: str) -> Option<f64> {
+        std.sync.Mutex.with<Vec<MetricPoint>, Option<f64>>(state, |mut points: Vec<MetricPoint>| -> Option<f64> {
+            let found: Option<f64> = .None
+            let i = 0u64
+            while i < points.len() {
+                if points[i].name == name {
+                    found = .Some(points[i].value)
+                }
+                i += 1
+            }
+            found
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<MetricPoint>, ()>(state, |mut points: Vec<MetricPoint>| {
+            points.clear()
+        })
+    }
+}
