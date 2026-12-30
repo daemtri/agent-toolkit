@@ -1,0 +1,432 @@
+namespace pi_ai
+
+priv fn t_model(provider: str, id: str, api: Api) -> Model {
+    let model = Model.new(provider, id, api)
+    model.max_tokens = 1024
+    model
+}
+
+priv fn t_context(move text: str) -> Context {
+    Context.user(text)
+}
+
+priv fn t_seek(model: Model, context: Context, options: StreamOptions) -> AssistantStream needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    stream_simple(model, context, options)
+}
+
+priv fn t_text_of(stream: AssistantStream) -> str {
+    let message = stream.message
+    content_text(message.content)
+}
+
+priv fn t_tool_call_of(message: AssistantMessage) -> Option<ToolCall> {
+    for block in message.content {
+        if block is .ToolCall { call } {
+            return .Some(call.clone())
+        }
+    }
+    Option.None
+}
+
+test "auth static and empty resolve provider keys" {
+    provide { Auth.Static([("openai", "sk-openai"), ("deepseek", "sk-ds")]) } {
+        assert Auth.api_key("openai") is .Some(_)
+        assert (Auth.api_key("openai") ?? "") == "sk-openai"
+        assert (Auth.api_key("deepseek") ?? "") == "sk-ds"
+        assert Auth.api_key("missing") is .None
+    }
+    provide { Auth.Empty } {
+        assert Auth.api_key("openai") is .None
+    }
+}
+
+test "auth env reads conventional provider environment variables" {
+    provide { std.sys.Env.Test, Auth.Env } {
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "sk-env-deepseek")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-env-anthropic")
+        assert (Auth.api_key("deepseek") ?? "") == "sk-env-deepseek"
+        assert (Auth.api_key("anthropic") ?? "") == "sk-env-anthropic"
+        assert Auth.api_key("unknown") is .None
+    }
+}
+
+test "faux echo provider streams text events" {
+    let model = t_model("faux", "faux-echo", .Faux)
+    provide { Transport.Faux(Vec.new()), Auth.Empty, FauxProvider.Echo, std.sys.Clock.Fixed } {
+        let stream = stream_simple(model.clone(), t_context("hello"), StreamOptions.default())
+        assert t_text_of(stream.clone()) == "faux: hello"
+        assert stream.message.stop_reason == .Stop
+        let mut_has_delta = false
+        for event in stream.events {
+            match event {
+                .TextDelta { delta, .. } => {
+                    if delta == "faux: hello" {
+                        mut_has_delta = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert mut_has_delta
+    }
+}
+
+test "faux scripted provider returns scripted messages and reports exhaustion" {
+    let model = t_model("faux", "faux-echo", .Faux)
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: "scripted" })
+    let message = AssistantMessage {
+        content,
+        api: .Faux,
+        provider: "faux",
+        model: "faux-echo",
+        usage: Usage.empty(),
+        stop_reason: .Stop,
+        error_message: .None,
+        timestamp_ms: 0,
+    }
+    let script: Vec<AssistantMessage> = Vec.new()
+    script.push(message)
+    provide { Transport.Faux(Vec.new()), Auth.Empty, FauxProvider.Scripted(move script), std.sys.Clock.Fixed } {
+        let first = stream_simple(model.clone(), t_context("ignored"), StreamOptions.default())
+        assert t_text_of(first.clone()) == "scripted"
+        let second = stream_simple(model.clone(), t_context("ignored"), StreamOptions.default())
+        assert second.message.stop_reason == .Error
+        assert (second.message.error_message ?? "").contains("exhausted")
+    }
+}
+
+test "models registry resolves catalog models and providers" {
+    let models = builtin_models()
+    let openai = models.get_model("openai", "gpt-4o-mini")
+    assert openai is .Some(_)
+    match openai {
+        .Some(model) => {
+            assert model.api == .OpenAiResponses
+            assert model.provider == "openai"
+        },
+        .None => fail PiError.new("missing openai model"),
+    }
+    let deepseek = models.get_model("deepseek", "deepseek-chat")
+    assert deepseek is .Some(_)
+    match deepseek {
+        .Some(model) => assert model.api == .OpenAiCompletions,
+        .None => fail PiError.new("missing deepseek model"),
+    }
+    assert models.get_model("openai", "missing") is .None
+    assert models.models_for("anthropic").len() == 2
+    assert models.all_models().len() >= 7
+}
+
+test "openai completions parses thinking text and usage" {
+    let model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    model.base_url = "https://api.deepseek.com/v1"
+    model.input_cost_per_million = 0.27
+    model.output_cost_per_million = 1.10
+    let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Static([("deepseek", "sk-ds")]),
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("hi"), StreamOptions.default())
+        assert stream.message.stop_reason == .Stop
+        assert stream.message.usage.input == 10
+        assert stream.message.usage.output == 4
+        assert stream.message.usage.total_tokens == 14
+        assert stream.message.usage.cost.total > 0.0
+        let text = content_text(stream.message.content.clone())
+        assert text == "Hello world"
+        let mut_thinking = ""
+        for block in stream.message.content {
+            match block {
+                .Thinking { text, .. } => { mut_thinking.push(text.clone()) },
+                _ => (),
+            }
+        }
+        assert mut_thinking == "think "
+        let requests = TransportProbe.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.deepseek.com/v1/chat/completions"
+        assert requests[0].body.contains("\"stream\":true")
+        assert requests[0].body.contains("\"model\":\"deepseek-chat\"")
+        assert header_value(requests[0].headers.clone(), "Authorization") is .Some("Bearer sk-ds")
+    }
+}
+
+priv fn thinking_append_test(mut out: str, move text: str) {
+    out.push(text)
+}
+
+test "openai completions streams tool calls" {
+    let model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"UTC\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("time?"), StreamOptions.default())
+        assert stream.message.stop_reason == .ToolUse
+        let call = t_tool_call_of(stream.message.clone())
+        assert call is .Some(_)
+        match call {
+            .Some(found) => {
+                assert found.id == "call_1"
+                assert found.name == "get_time"
+                assert found.arguments_json == "{\"tz\":\"UTC\"}"
+            },
+            .None => fail PiError.new("missing tool call"),
+        }
+    }
+}
+
+test "openai completions turns non-2xx responses into error stream" {
+    let model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.new(429, "{\"error\":{\"message\":\"rate limited\"}}"))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("hi"), StreamOptions.default())
+        assert stream.message.stop_reason == .Error
+        assert (stream.message.error_message ?? "").contains("rate limited")
+        let has_error = false
+        for event in stream.events {
+            if event is .Error { .. } {
+                has_error = true
+            }
+        }
+        assert has_error
+    }
+}
+
+test "openai responses parses thinking text and usage" {
+    let model = t_model("openai", "gpt-4o-mini", .OpenAiResponses)
+    let body = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan \"}\n\ndata: {\"type\":\"response.reasoning_summary_text.done\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" there\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":1}}}}\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Static([("openai", "sk-oai")]),
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let context = Context.with_system_prompt("be brief")
+        context.push_user("hi")
+        let stream = t_seek(model.clone(), context, StreamOptions.default())
+        assert stream.message.stop_reason == .Stop
+        assert stream.message.usage.input == 5
+        assert stream.message.usage.output == 3
+        assert stream.message.usage.cache_read == 1
+        assert stream.message.usage.total_tokens == 8
+        assert content_text(stream.message.content.clone()) == "Hi there"
+        let requests = TransportProbe.requests()
+        assert requests[0].url == "https://api.openai.com/v1/responses"
+        assert requests[0].body.contains("\"instructions\":\"be brief\"")
+        assert header_value(requests[0].headers.clone(), "Authorization") is .Some("Bearer sk-oai")
+    }
+}
+
+test "openai responses parses function calls" {
+    let model = t_model("openai", "gpt-4o-mini", .OpenAiResponses)
+    let body = "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item_1\",\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_1\",\"delta\":\"{\\\"q\\\":\\\"x\\\"}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("find"), StreamOptions.default())
+        assert stream.message.stop_reason == .ToolUse
+        match t_tool_call_of(stream.message.clone()) {
+            .Some(call) => {
+                assert call.id == "call_9"
+                assert call.name == "lookup"
+                assert call.arguments_json == "{\"q\":\"x\"}"
+            },
+            .None => fail PiError.new("missing function call"),
+        }
+    }
+}
+
+test "anthropic messages parses thinking text usage and headers" {
+    let model = t_model("anthropic", "claude-sonnet-4-6", .AnthropicMessages)
+    let body = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":0,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Static([("anthropic", "sk-ant")]),
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let context = Context.with_system_prompt("system prompt")
+        context.push_user("hi")
+        let stream = t_seek(model.clone(), context, StreamOptions.default())
+        assert stream.message.stop_reason == .Stop
+        assert stream.message.usage.input == 12
+        assert stream.message.usage.output == 5
+        assert stream.message.usage.cache_read == 2
+        assert stream.message.usage.cache_write == 1
+        assert content_text(stream.message.content.clone()) == "Hello"
+        let requests = TransportProbe.requests()
+        assert requests[0].url == "https://api.anthropic.com/v1/messages"
+        assert header_value(requests[0].headers.clone(), "x-api-key") is .Some("sk-ant")
+        assert header_value(requests[0].headers.clone(), "anthropic-version") is .Some("2023-06-01")
+        assert requests[0].body.contains("\"system\":\"system prompt\"")
+        assert requests[0].body.contains("\"max_tokens\":1024")
+    }
+}
+
+test "anthropic messages parses tool use blocks" {
+    let model = t_model("anthropic", "claude-sonnet-4-6", .AnthropicMessages)
+    let body = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"y\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("find"), StreamOptions.default())
+        assert stream.message.stop_reason == .ToolUse
+        match t_tool_call_of(stream.message.clone()) {
+            .Some(call) => {
+                assert call.id == "toolu_1"
+                assert call.name == "lookup"
+                assert call.arguments_json == "{\"q\":\"y\"}"
+            },
+            .None => fail PiError.new("missing tool use"),
+        }
+    }
+}
+
+test "anthropic messages turns http failure into error stream" {
+    let model = t_model("anthropic", "claude-sonnet-4-6", .AnthropicMessages)
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.new(401, "{\"error\":{\"message\":\"bad key\"}}"))
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        std.sys.Clock.Fixed,
+    } {
+        let stream = t_seek(model.clone(), t_context("hi"), StreamOptions.default())
+        assert stream.message.stop_reason == .Error
+        assert (stream.message.error_message ?? "").contains("bad key")
+    }
+}
+
+test "pi model bridge drives agent_core with faux provider" {
+    let model_spec = agent_core.ModelSpec {
+        id: "faux-echo",
+        name: "Faux Echo",
+        provider: "faux",
+        api: "faux",
+        context_window: 128000,
+        max_tokens: 4096,
+    }
+    provide {
+        Transport.Faux(Vec.new()),
+        Auth.Empty,
+        FauxProvider.Echo,
+        PiModel,
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        agent_core.ToolRuntime.Scripted(Vec.new(), Vec.new()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let agent = agent_core.Agent.new(agent_core.AgentConfig.new(model_spec))
+        agent_core.Agent.prompt_text(mut agent, "hi")?
+        assert agent.state.messages.len() == 2
+        let last = agent.state.messages[1].clone()
+        match last {
+            .Assistant(message) => {
+                assert message.stop_reason == .Stop
+                let text = content_text_from_agent(message.content.clone())
+                assert text == "faux: hi"
+            },
+            _ => fail PiError.new("expected assistant message"),
+        }
+    }
+}
+
+priv fn content_text_from_agent(content: Vec<agent_core.Content>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => parts.push(text.clone()),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "")
+}
+
+test "pi model bridge maps openai completions chunks through agent_core Model service" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" bridge\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok(body))
+    let model_spec = agent_core.ModelSpec {
+        id: "deepseek-chat",
+        name: "DeepSeek Chat",
+        provider: "deepseek",
+        api: "openai-completions",
+        context_window: 64000,
+        max_tokens: 1024,
+    }
+    provide {
+        Transport.Faux(move responses),
+        Auth.Empty,
+        FauxProvider.Echo,
+        PiModel,
+        std.sys.Clock.Fixed,
+    } {
+        let req = agent_core.ModelRequest {
+            agent_id: 1,
+            model: model_spec,
+            messages: Vec.new(),
+            tools: Vec.new(),
+            thinking_level: .Off,
+            session_id: .None,
+            options: agent_core.ModelOptions.default(),
+        }
+        let turn = agent_core.Model.open(req)?
+        let mut_deltas: u64 = 0
+        let mut_final_text = ""
+        let done = false
+        while !done {
+            match agent_core.Model.next(turn)? {
+                .Some(.Delta { .. }) => {
+                    mut_deltas += 1
+                },
+                .Some(.Final { message }) => {
+                    mut_final_text = content_text_from_agent(message.content.clone())
+                    done = true
+                },
+                .None => {
+                    done = true
+                },
+            }
+        }
+        agent_core.Model.close(turn)
+        assert mut_deltas > 0
+        assert mut_final_text == "Hello bridge"
+    }
+}

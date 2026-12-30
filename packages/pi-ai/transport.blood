@@ -1,0 +1,48 @@
+namespace pi_ai
+
+priv struct FauxTransportState {
+    responses: Vec<TransportResponse>,
+    requests: Vec<TransportRequest>,
+}
+
+priv fn faux_transport_state_new(move responses: Vec<TransportResponse>) -> std.sync.Mutex<FauxTransportState> {
+    std.sync.Mutex.new(FauxTransportState {
+        responses,
+        requests: Vec.new(),
+    })
+}
+
+/// Scripted transport: each `send` pops the next response and records the
+/// request. Fails when the script is exhausted.
+pub layer Transport.Faux(move responses: Vec<TransportResponse>): Transport, TransportProbe {
+    let state: std.sync.Mutex<FauxTransportState> = faux_transport_state_new(move responses)
+
+    fn send(req: TransportRequest) -> TransportResponse fails { PiError } {
+        let next = std.sync.Mutex.with<FauxTransportState, Option<TransportResponse>>(state, |mut st: FauxTransportState| -> Option<TransportResponse> {
+            st.requests.push(req.clone())
+            st.responses.try_remove(0)
+        })
+        let .Some(response) = next else {
+            fail PiError.new("faux transport has no remaining scripted responses")
+        }
+        response
+    }
+
+    fn requests() -> Vec<TransportRequest> {
+        std.sync.Mutex.with<FauxTransportState, Vec<TransportRequest>>(state, |mut st: FauxTransportState| -> Vec<TransportRequest> {
+            st.requests.clone()
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<FauxTransportState, u64>(state, |mut st: FauxTransportState| -> u64 {
+            st.requests.len()
+        })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<FauxTransportState, ()>(state, |mut st: FauxTransportState| {
+            st.requests.clear()
+        })
+    }
+}

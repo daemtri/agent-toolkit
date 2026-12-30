@@ -1,0 +1,44 @@
+namespace pi_ai
+
+/// Real HTTP transport backed by `pkg/http`'s buffered `http.Client`.
+/// Certificate validation/TLS in `pkg/http` is pre-alpha; applications that do
+/// not need live requests can use `Transport.Faux` or their own layer.
+pub layer Transport.Http: Transport needs { http.Client } {
+    fn send(req: TransportRequest) -> TransportResponse fails { PiError } {
+        let request = match req.method {
+            "GET" => http.ClientRequest.get(req.url),
+            "PUT" => http.ClientRequest.put(req.url),
+            "PATCH" => http.ClientRequest.patch(req.url),
+            "DELETE" => http.ClientRequest.delete(req.url),
+            _ => http.ClientRequest.post(req.url),
+        }
+        let request = if req.body.is_empty() {
+            request
+        } else {
+            request.with_text_body(req.body)
+        }
+        let current = request
+        for header in req.headers {
+            let added = try current.with_header(header.0.clone(), header.1.clone())
+            match added {
+                .Ok(next) => {
+                    current = next
+                },
+                .Err(error) => {
+                    fail PiError.new("invalid HTTP header: ${error}")
+                },
+            }
+        }
+        let response = try http.Client.execute(current)
+        match response {
+            .Ok(resp) => {
+                let body = match try std.text.from_utf8(resp.body) {
+                    .Ok(text) => text,
+                    .Err(_) => fail PiError.new("HTTP response body is not valid UTF-8"),
+                }
+                TransportResponse { status: resp.status, headers: Vec.new(), body }
+            },
+            .Err(error) => fail PiError.new("HTTP transport error: ${error}"),
+        }
+    }
+}

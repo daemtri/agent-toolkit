@@ -2,7 +2,7 @@ namespace agent_core
 
 /// Effectful model boundary. A layer turns a `ModelRequest` into a pull stream
 /// of assistant deltas followed by a final assistant message.
-pub shareable service Model {
+pub service Model {
     fn open(req: ModelRequest) -> ModelTurn fails { AgentError };
     fn next(turn: ModelTurn) -> Option<ModelChunk> fails { AgentError };
     fn close(turn: ModelTurn);

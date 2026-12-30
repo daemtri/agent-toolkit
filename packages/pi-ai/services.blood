@@ -1,0 +1,25 @@
+namespace pi_ai
+
+/// Synchronous transport boundary. `Transport.Faux` provides deterministic
+/// replies for tests; `Transport.Http` uses `pkg/http` for real requests.
+pub shareable service Transport {
+    fn send(req: TransportRequest) -> TransportResponse fails { PiError };
+}
+
+/// Provider API key resolution. Phase 1 supports static keys and environment
+/// variables; OAuth layers can implement this service later.
+pub service Auth {
+    fn api_key(provider: str) -> Option<str>;
+}
+
+/// Deterministic scripted or echo provider behind `Api.Faux`.
+pub shareable service FauxProvider {
+    fn respond(model: Model, context: Context) -> AssistantMessage;
+}
+
+/// Inspection companion for `Transport.Faux`.
+pub service TransportProbe {
+    fn requests() -> Vec<TransportRequest>;
+    fn len() -> u64;
+    fn clear();
+}

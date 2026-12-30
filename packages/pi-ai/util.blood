@@ -1,0 +1,48 @@
+namespace pi_ai
+
+pub fn join_url(base: str, path: str) -> str {
+    let out = base.trim()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(path)
+    out
+}
+
+pub fn resolve_api_key(model: Model, options: StreamOptions) -> Option<str> needs { Auth } {
+    if options.api_key is .Some(key) {
+        return .Some(key.clone())
+    }
+    Auth.api_key(model.provider)
+}
+
+pub fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for header in headers {
+        if header.0 == name {
+            return .Some(header.1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn content_text(content: Vec<Content>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => parts.push(text.clone()),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "")
+}
+
+pub fn content_text_view(content: [Content]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => parts.push(text.clone()),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "")
+}

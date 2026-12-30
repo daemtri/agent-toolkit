@@ -1,0 +1,289 @@
+namespace pi_ai
+
+priv fn oai_responses_input_json(context: Context) -> str {
+    let items: Vec<str> = Vec.new()
+    for message in context.messages {
+        match message {
+            .System(system) => {
+                items.push("{\"role\":\"system\",\"content\":[{\"type\":\"input_text\",\"text\":${json_quote(system.content)}}]}")
+            },
+            .User(user) => {
+                let text = content_text(user.content)
+                items.push("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${json_quote(text)}}]}")
+            },
+            .Assistant(assistant) => {
+                let text = content_text(assistant.content)
+                if !text.is_empty() {
+                    items.push("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${json_quote(text)}}]}")
+                }
+                for block in assistant.content {
+                    match block {
+                        .ToolCall { call } => {
+                            items.push("{\"type\":\"function_call\",\"call_id\":${json_quote(call.id)},\"name\":${json_quote(call.name)},\"arguments\":${json_quote(call.arguments_json)}}")
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            .ToolResult(result) => {
+                let text = content_text(result.content)
+                items.push("{\"type\":\"function_call_output\",\"call_id\":${json_quote(result.tool_call_id)},\"output\":${json_quote(text)}}")
+            },
+        }
+    }
+    std.text.join(items, ",")
+}
+
+priv fn oai_responses_tools_json(tools: Vec<Tool>) -> str {
+    let items: Vec<str> = Vec.new()
+    for tool in tools {
+        items.push("{\"type\":\"function\",\"name\":${json_quote(tool.name)},\"description\":${json_quote(tool.description)},\"parameters\":${tool.parameters_json}}")
+    }
+    std.text.join(items, ",")
+}
+
+pub fn build_openai_responses_request(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let base = if model.base_url.is_empty() { "https://api.openai.com/v1" } else { model.base_url.trim() }
+    let url = join_url(base, "responses")
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    match api_key {
+        .Some(key) => headers.push(("Authorization", "Bearer ${key}")),
+        .None => (),
+    }
+    for header in options.headers {
+        headers.push(header.clone())
+    }
+
+    let body = ""
+    body.push("{\"model\":${json_quote(model.id)}")
+    body.push(",\"input\":[${oai_responses_input_json(context)}]")
+    body.push(",\"stream\":true")
+    match context.system_prompt {
+        .Some(system) => body.push(",\"instructions\":${json_quote(system)}"),
+        .None => (),
+    }
+    match options.temperature {
+        .Some(value) => body.push(",\"temperature\":${value}"),
+        .None => (),
+    }
+    match options.max_tokens {
+        .Some(value) => body.push(",\"max_output_tokens\":${value}"),
+        .None => (),
+    }
+    if !context.tools.is_empty() {
+        body.push(",\"tools\":[${oai_responses_tools_json(context.tools)}]")
+    }
+    body.push("}")
+    TransportRequest.post(move url, move headers, move body)
+}
+
+priv fn responses_usage(value: std.json.Value) -> Usage {
+    let usage = Usage.empty()
+    usage.input = json_field_u64(value, "input_tokens") ?? 0
+    usage.output = json_field_u64(value, "output_tokens") ?? 0
+    usage.total_tokens = json_field_u64(value, "total_tokens") ?? 0
+    match json_get(value, "input_tokens_details") {
+        .Some(details) => {
+            usage.cache_read = json_field_u64(details, "cached_tokens") ?? 0
+        },
+        .None => (),
+    }
+    usage
+}
+
+pub fn parse_openai_responses_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
+    let events = sse_data_events(body)
+    let acc = StreamAccumulator.new(model)
+    acc.start()
+
+    let next_index: u64 = 0
+    let text_index: Option<u64> = .None
+    let thinking_index: Option<u64> = .None
+    let tool_indices: Map<str, u64> = Map.new()
+    let tool_calls_seen = false
+    let final_usage: Option<Usage> = .None
+    let stop_reason: StopReason = .Stop
+
+    for data in events {
+        if data == "[DONE]" {
+            break
+        }
+        let .Some(value) = json_parse(data) else { continue }
+        let event_type = json_field_str(value, "type") ?? ""
+        match event_type {
+            "response.output_text.delta" => {
+                let delta = json_field_str(value, "delta") ?? ""
+                if !delta.is_empty() {
+                    if text_index is .None {
+                        let idx = next_index
+                        next_index += 1
+                        text_index = .Some(idx)
+                        acc.text_start(idx)
+                    }
+                    let idx = text_index ?? 0
+                    acc.text_delta(idx, delta)
+                }
+            },
+            "response.output_text.done" => {
+                if text_index is .Some(idx) {
+                    acc.text_end(idx)
+                }
+            },
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let delta = json_field_str(value, "delta") ?? ""
+                if !delta.is_empty() {
+                    if thinking_index is .None {
+                        let idx = next_index
+                        next_index += 1
+                        thinking_index = .Some(idx)
+                        acc.thinking_start(idx)
+                    }
+                    let idx = thinking_index ?? 0
+                    acc.thinking_delta(idx, delta)
+                }
+            },
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                if thinking_index is .Some(idx) {
+                    acc.thinking_end(idx)
+                }
+            },
+            "response.output_item.added" => {
+                match json_get(value, "item") {
+                    .Some(item) => {
+                        if json_field_str(item, "type") is .Some("function_call") {
+                            tool_calls_seen = true
+                            let item_id = json_field_str(item, "id") ?? (json_field_str(item, "call_id") ?? "")
+                            let call_id = json_field_str(item, "call_id") ?? item_id.clone()
+                            let name = json_field_str(item, "name") ?? ""
+                            let idx = next_index
+                            next_index += 1
+                            tool_indices.insert(item_id, idx)
+                            acc.tool_start(idx, call_id, name)
+                            match json_field_str(item, "arguments") {
+                                .Some(arguments) => {
+                                    if !arguments.is_empty() {
+                                        acc.tool_delta(idx, arguments)
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "response.function_call_arguments.delta" => {
+                let item_id = json_field_str(value, "item_id") ?? ""
+                match tool_indices.lookup(item_id) {
+                    .Some(idx) => {
+                        let delta = json_field_str(value, "delta") ?? ""
+                        if !delta.is_empty() {
+                            acc.tool_delta(idx, delta)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "response.function_call_arguments.done" => {},
+            "response.completed" | "response.incomplete" => {
+                if event_type == "response.incomplete" {
+                    stop_reason = .Length
+                }
+                match json_get(value, "response") {
+                    .Some(response) => {
+                        match json_get(response, "usage") {
+                            .Some(usage_value) => {
+                                final_usage = .Some(responses_usage(usage_value))
+                            },
+                            .None => (),
+                        }
+                        match json_get(response, "error") {
+                            .Some(error) => {
+                                let message = json_field_str(error, "message") ?? "OpenAI response failed"
+                                return error_stream(model, .Error, message)
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "response.failed" => {
+                let message = match json_get(value, "response") {
+                    .Some(response) => match json_get(response, "error") {
+                        .Some(error) => json_field_str(error, "message") ?? "OpenAI response failed",
+                        .None => "OpenAI response failed",
+                    },
+                    .None => "OpenAI response failed",
+                }
+                return error_stream(model, .Error, message)
+            },
+            "error" => {
+                let message = match json_get(value, "error") {
+                    .Some(error) => json_field_str(error, "message") ?? "OpenAI stream error",
+                    .None => json_field_str(value, "message") ?? "OpenAI stream error",
+                }
+                return error_stream(model, .Error, message)
+            },
+            _ => (),
+        }
+    }
+
+    if thinking_index is .Some(idx) {
+        acc.thinking_end(idx)
+    }
+    if text_index is .Some(idx) {
+        acc.text_end(idx)
+    }
+    let content_len = acc.partial.content.len()
+    let i = 0u64
+    while i < content_len {
+        match acc.partial.content.get_cloned(i) {
+            .Some(.ToolCall { call }) => {
+                acc.tool_end(i, call)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    let final_stop: StopReason = if tool_calls_seen && stop_reason == .Stop { StopReason.ToolUse } else { stop_reason }
+    let raw_usage = final_usage ?? Usage.empty()
+    let usage = Usage.estimated_cost(move raw_usage, model)
+    acc.finish(final_stop, move usage)
+}
+
+pub fn stream_openai_responses(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_openai_responses_request(model, context, options, api_key)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => return error_stream(model, .Error, error.message),
+    }
+    if response.status < 200 || response.status >= 300 {
+        let message = provider_error_message(response.status, response.body)
+        return error_stream(model, .Error, move message)
+    }
+    if sse_data_events(response.body).is_empty() {
+        return error_stream(model, .Error, "provider returned no SSE events")
+    }
+    parse_openai_responses_sse(model, response.body)
+}
+
+pub fn complete_openai_responses(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
+    let stream = stream_openai_responses(model, context, options)
+    stream.result()
+}

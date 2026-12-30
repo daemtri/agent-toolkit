@@ -1,0 +1,116 @@
+# pi_ai
+
+Blood-native Phase 1 of `@earendil-works/pi-ai`: unified model/message/tool
+protocol, streaming event construction, provider registry, deterministic Faux
+provider, API-key authentication, and protocol implementations for
+OpenAI-compatible Chat Completions, OpenAI Responses, and Anthropic Messages.
+
+## Phase 1 scope
+
+Included:
+
+- Unified `Model`, `Context`, `Message`, `Content`, `Tool`, `Usage`/`Cost`,
+  `AssistantEvent` / `AssistantStream`
+- `Transport`, `Auth`, `FauxProvider` effects with replaceable layers
+- `Transport.Faux` + `TransportProbe` for deterministic tests
+- `Transport.Http` backed by Blood `pkg/http` (`http.Client`)
+- `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`)
+- `FauxProvider.Echo` and `FauxProvider.Scripted`
+- SSE parsing and protocol adapters:
+  - `openai-completions`
+  - `openai-responses`
+  - `anthropic-messages`
+- `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `faux`
+  provider catalogs and `stream_simple` / `complete_simple`
+- `agent_core` adapter layer `pi_ai.PiModel` implementing
+  `agent_core.Model` (with tool calls, thinking, usage, and streaming deltas)
+
+Not included yet (later phases): OAuth/credential store, Google/Vertex/Azure,
+Bedrock, image generation, classifiers, telemetry, CLI, live incremental
+network streaming (Transport is request/response in Phase 1; events are emitted
+in protocol order from the parsed response).
+
+## Quick start with Faux layers
+
+```blood
+provide {
+    Transport.Faux(move responses),
+    Auth.Empty,
+    FauxProvider.Echo,
+    std.sys.Clock.Fixed,
+} {
+    let model = Model.new("faux", "faux-echo", .Faux)
+    let stream = stream_simple(model, Context.user("hello"), StreamOptions.default())
+    // stream.events: Start, TextStart, TextDelta, TextEnd, Done
+    // stream.message: final AssistantMessage
+}
+```
+
+## Using real HTTP and providers
+
+```blood
+provide {
+    http.Client.Host,
+    Transport.Http,
+    Auth.Static([("openai", "sk-...")]),
+    FauxProvider.Echo,
+    std.sys.Clock.Fixed, // or leave Clock.Live for a real program
+} {
+    let models = builtin_models()
+    match models.get_model("openai", "gpt-4o-mini") {
+        .Some(model) => {
+            let reply = complete_simple(model, Context.user("hi"), StreamOptions.default())
+            // reply.content / reply.usage / reply.stop_reason
+        },
+        .None => (),
+    }
+}
+```
+
+Provider protocol is selected by `Model.api`:
+
+- `OpenAiCompletions` — OpenAI-compatible `/chat/completions` endpoints
+  (DeepSeek, OpenRouter, Ollama/vLLM/LM Studio-style endpoints, etc.)
+- `OpenAiResponses` — OpenAI `/responses`
+- `AnthropicMessages` — Anthropic `/v1/messages`
+- `Faux` — deterministic provider service
+
+All provider functions encode transport/HTTP/protocol failures as an
+`AssistantStream` whose final `AssistantMessage` has `stop_reason == .Error`
+and `error_message` set; `complete_simple` returns that final message.
+`pi_ai.PiModel` converts those into `agent_core` error assistant messages, so
+`agent_core.Agent` sees normal error turns.
+
+## Agent integration
+
+Provide `pi_ai.PiModel` alongside a `pi_ai.Transport`, `pi_ai.Auth`, and
+`pi_ai.FauxProvider` layer:
+
+```blood
+provide {
+    Transport.Faux(move responses),
+    Auth.Static([("deepseek", "sk-ds")]),
+    FauxProvider.Echo,
+    PiModel,
+    // ... agent_core layers
+} {
+    let config = agent_core.AgentConfig.new(agent_core.ModelSpec {
+        id: "deepseek-chat",
+        name: "DeepSeek Chat",
+        provider: "deepseek",
+        api: "openai-completions",
+        context_window: 64000,
+        max_tokens: 1024,
+    })
+    let agent = agent_core.Agent.new(move config)
+    agent_core.Agent.prompt_text(mut agent, "hi")?
+}
+```
+
+## Verify
+
+```sh
+blood check
+blood test
+blood lint
+```

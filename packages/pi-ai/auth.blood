@@ -1,0 +1,48 @@
+namespace pi_ai
+
+pub layer Auth.Empty: Auth {
+    fn api_key(_provider: str) -> Option<str> { .None }
+}
+
+pub layer Auth.Static(move keys: Vec<(str, str)>): Auth {
+    fn api_key(provider: str) -> Option<str> {
+        for key in keys {
+            if key.0 == provider {
+                return .Some(key.1.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+priv fn env_key_name(provider: str) -> str {
+    match provider {
+        "openai" => "OPENAI_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "xai" => "XAI_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "google" => "GEMINI_API_KEY",
+        "azure" => "AZURE_OPENAI_API_KEY",
+        "moonshot" => "MOONSHOT_API_KEY",
+        "minimax" => "MINIMAX_API_KEY",
+        "together" => "TOGETHER_API_KEY",
+        "fireworks" => "FIREWORKS_API_KEY",
+        "cerebras" => "CEREBRAS_API_KEY",
+        "nvidia" => "NVIDIA_API_KEY",
+        _ => "",
+    }
+}
+
+/// Reads the conventional environment variable for a built-in provider.
+pub layer Auth.Env: Auth needs { std.sys.Env } {
+    fn api_key(provider: str) -> Option<str> {
+        let name = env_key_name(provider)
+        if name.is_empty() {
+            return .None
+        }
+        std.sys.Env.var_non_empty(name)
+    }
+}

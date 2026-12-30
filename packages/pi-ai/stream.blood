@@ -1,0 +1,241 @@
+namespace pi_ai
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn json_parse(text: str) -> Option<std.json.Value> {
+    let bytes = std.bytes.of_str(text)
+    let parsed = try std.json.decode_value_bytes(bytes, 128)
+    match parsed {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+pub fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => .Some(field.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn json_at(value: std.json.Value, index: u64) -> Option<std.json.Value> {
+    match value.at_view(index) {
+        .Some(item) => .Some(item.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn json_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_field_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_field_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn json_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+/// Collects SSE `data:` payloads, joining multi-line payloads with newlines.
+pub fn sse_data_events(body: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let data = ""
+    for line in body.lines() {
+        if line.is_empty() {
+            if !data.is_empty() {
+                out.push(data.clone())
+                data = ""
+            }
+        } else if line.starts_with("data:") {
+            let payload = line[5..].trim()
+            if !data.is_empty() {
+                data.push("\n")
+            }
+            data.push(payload)
+        }
+    }
+    if !data.is_empty() {
+        out.push(data.clone())
+    }
+    out
+}
+
+pub struct StreamAccumulator {
+    pub events: Vec<AssistantEvent>,
+    pub partial: AssistantMessage,
+}
+
+pub fn StreamAccumulator.new(model: Model) -> StreamAccumulator needs { std.sys.Clock } {
+    StreamAccumulator {
+        events: Vec.new(),
+        partial: AssistantMessage {
+            content: Vec.new(),
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            usage: Usage.empty(),
+            stop_reason: .Stop,
+            error_message: .None,
+            timestamp_ms: now_ms(),
+        },
+    }
+}
+
+priv fn ensure_content_count(mut content: Vec<Content>, count: u64) {
+    if content.len() < count {
+        content.reserve(count - content.len())
+        while content.len() < count {
+            content.push(Content.Text { text: "" })
+        }
+    }
+}
+
+pub fn StreamAccumulator.start(mut acc: StreamAccumulator) {
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.Start { partial })
+}
+
+pub fn StreamAccumulator.text_start(mut acc: StreamAccumulator, index: u64) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    acc.partial.content[index] = Content.Text { text: "" }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.TextStart { content_index: index, partial })
+}
+
+pub fn StreamAccumulator.text_delta(mut acc: StreamAccumulator, index: u64, delta: str) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    let current = acc.partial.content.get_cloned(index) ?? Content.Text { text: "" }
+    match current {
+        .Text { text } => {
+            let combined = text
+            combined.push(delta)
+            acc.partial.content[index] = Content.Text { text: combined }
+        },
+        _ => {
+            acc.partial.content[index] = Content.Text { text: delta.clone() }
+        },
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.TextDelta { content_index: index, delta: delta.clone(), partial })
+}
+
+pub fn StreamAccumulator.text_end(mut acc: StreamAccumulator, index: u64) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    let content = match acc.partial.content.get_view(index) {
+        .Some(.Text { text }) => text.clone(),
+        _ => "",
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.TextEnd { content_index: index, content, partial })
+}
+
+pub fn StreamAccumulator.thinking_start(mut acc: StreamAccumulator, index: u64) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    acc.partial.content[index] = Content.Thinking { text: "", signature: .None }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ThinkingStart { content_index: index, partial })
+}
+
+pub fn StreamAccumulator.thinking_delta(mut acc: StreamAccumulator, index: u64, delta: str) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    let current = acc.partial.content.get_cloned(index) ?? Content.Text { text: "" }
+    match current {
+        .Thinking { text, signature } => {
+            let combined = text
+            combined.push(delta)
+            acc.partial.content[index] = Content.Thinking { text: combined, signature }
+        },
+        _ => {
+            acc.partial.content[index] = Content.Thinking { text: delta.clone(), signature: .None }
+        },
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ThinkingDelta { content_index: index, delta: delta.clone(), partial })
+}
+
+pub fn StreamAccumulator.thinking_end(mut acc: StreamAccumulator, index: u64) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    let content = match acc.partial.content.get_view(index) {
+        .Some(.Thinking { text, .. }) => text.clone(),
+        _ => "",
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ThinkingEnd { content_index: index, content, partial })
+}
+
+pub fn StreamAccumulator.tool_start(mut acc: StreamAccumulator, index: u64, id: str, name: str) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    acc.partial.content[index] = Content.ToolCall {
+        call: ToolCall { id: id.clone(), name: name.clone(), arguments_json: "" },
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ToolCallStart { content_index: index, partial })
+}
+
+pub fn StreamAccumulator.tool_delta(mut acc: StreamAccumulator, index: u64, delta: str) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    let current = acc.partial.content.get_cloned(index) ?? Content.Text { text: "" }
+    match current {
+        .ToolCall { call } => {
+            let updated = ToolCall {
+                id: call.id,
+                name: call.name,
+                arguments_json: call.arguments_json,
+            }
+            updated.arguments_json.push(delta)
+            acc.partial.content[index] = Content.ToolCall { call: updated }
+        },
+        _ => (),
+    }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ToolCallDelta { content_index: index, delta: delta.clone(), partial })
+}
+
+pub fn StreamAccumulator.tool_end(mut acc: StreamAccumulator, index: u64, move tool_call: ToolCall) {
+    ensure_content_count(mut acc.partial.content, index + 1)
+    acc.partial.content[index] = Content.ToolCall { call: tool_call.clone() }
+    let partial = acc.partial.clone()
+    acc.events.push(AssistantEvent.ToolCallEnd { content_index: index, tool_call, partial })
+}
+
+pub fn StreamAccumulator.finish(move acc: StreamAccumulator, stop_reason: StopReason, move usage: Usage) -> AssistantStream {
+    acc.partial.stop_reason = stop_reason
+    acc.partial.usage = usage
+    let message = acc.partial.clone()
+    acc.events.push(AssistantEvent.Done { reason: stop_reason, message: message.clone() })
+    AssistantStream { events: acc.events, message }
+}
+
+pub fn StreamAccumulator.finish_error(move acc: StreamAccumulator, stop_reason: StopReason, move error_message: str) -> AssistantStream {
+    acc.partial.stop_reason = stop_reason
+    acc.partial.error_message = .Some(error_message)
+    let message = acc.partial.clone()
+    acc.events.push(AssistantEvent.Error { reason: stop_reason, error: message.clone() })
+    AssistantStream { events: acc.events, message }
+}
+
+pub fn error_stream(model: Model, stop_reason: StopReason, move message: str) -> AssistantStream needs { std.sys.Clock } {
+    let acc = StreamAccumulator.new(model)
+    acc.partial.stop_reason = stop_reason
+    acc.partial.error_message = .Some(message)
+    let final_message = acc.partial.clone()
+    let events: Vec<AssistantEvent> = Vec.new()
+    events.push(AssistantEvent.Error { reason: stop_reason, error: final_message.clone() })
+    AssistantStream { events, message: final_message }
+}

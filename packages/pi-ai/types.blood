@@ -1,0 +1,355 @@
+namespace pi_ai
+
+pub struct PiError {
+    pub message: str,
+    pub status: u16,
+}
+
+pub fn PiError.new(move message: str) -> PiError {
+    PiError { message, status: 0 }
+}
+
+pub fn PiError.http(status: u16, move message: str) -> PiError {
+    PiError { message, status }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Api {
+    OpenAiCompletions,
+    OpenAiResponses,
+    AnthropicMessages,
+    Faux,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+pub struct Model {
+    pub provider: str,
+    pub id: str,
+    pub name: str,
+    pub api: Api,
+    pub base_url: str,
+    pub reasoning: bool,
+    pub context_window: u64,
+    pub max_tokens: u64,
+    pub input_cost_per_million: f64,
+    pub output_cost_per_million: f64,
+    pub cache_read_cost_per_million: f64,
+    pub cache_write_cost_per_million: f64,
+}
+
+pub fn Model.new(provider: str, id: str, api: Api) -> Model {
+    Model {
+        provider: provider.clone(),
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        base_url: "",
+        reasoning: false,
+        context_window: 128_000,
+        max_tokens: 8192,
+        input_cost_per_million: 0.0,
+        output_cost_per_million: 0.0,
+        cache_read_cost_per_million: 0.0,
+        cache_write_cost_per_million: 0.0,
+    }
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments_json: str,
+}
+
+pub enum Content {
+    Text { text: str },
+    Thinking { text: str, signature: Option<str> },
+    ToolCall { call: ToolCall },
+    Image { data: str, mime_type: str },
+}
+
+pub fn Content.text(move text: str) -> Content {
+    Content.Text { text }
+}
+
+pub struct Tool {
+    pub name: str,
+    pub description: str,
+    pub parameters_json: str,
+}
+
+pub fn Tool.new(name: str, description: str, parameters_json: str) -> Tool {
+    Tool {
+        name: name.clone(),
+        description: description.clone(),
+        parameters_json: parameters_json.clone(),
+    }
+}
+
+pub struct SystemMessage {
+    pub content: str,
+    pub timestamp_ms: u64,
+}
+
+pub struct UserMessage {
+    pub content: Vec<Content>,
+    pub timestamp_ms: u64,
+}
+
+pub struct AssistantMessage {
+    pub content: Vec<Content>,
+    pub api: Api,
+    pub provider: str,
+    pub model: str,
+    pub usage: Usage,
+    pub stop_reason: StopReason,
+    pub error_message: Option<str>,
+    pub timestamp_ms: u64,
+}
+
+pub struct ToolResultMessage {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub content: Vec<Content>,
+    pub details: std.json.Value,
+    pub is_error: bool,
+    pub timestamp_ms: u64,
+}
+
+pub enum Message {
+    System(SystemMessage),
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    ToolResult(ToolResultMessage),
+}
+
+pub struct Context {
+    pub system_prompt: Option<str>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<Tool>,
+}
+
+pub fn Context.new() -> Context {
+    Context {
+        system_prompt: .None,
+        messages: Vec.new(),
+        tools: Vec.new(),
+    }
+}
+
+pub fn Context.with_system_prompt(move prompt: str) -> Context {
+    Context {
+        system_prompt: .Some(prompt),
+        messages: Vec.new(),
+        tools: Vec.new(),
+    }
+}
+
+pub fn Context.user(move text: str) -> Context {
+    let context = Context.new()
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    context.messages.push(Message.User(UserMessage { content, timestamp_ms: 0 }))
+    context
+}
+
+pub fn Context.push_user(mut context: Context, move text: str) {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    context.messages.push(Message.User(UserMessage { content, timestamp_ms: 0 }))
+}
+
+pub fn Context.push_assistant(mut context: Context, move message: AssistantMessage) {
+    context.messages.push(Message.Assistant(message))
+}
+
+pub fn Context.push_tool_result(
+    mut context: Context,
+    move tool_call_id: str,
+    move tool_name: str,
+    move text: str,
+    is_error: bool,
+) {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    context.messages.push(Message.ToolResult(ToolResultMessage {
+        tool_call_id,
+        tool_name,
+        content,
+        details: .Null,
+        is_error,
+        timestamp_ms: 0,
+    }))
+}
+
+pub fn Context.last_user_text(context: Context) -> Option<str> {
+    let i = context.messages.len()
+    while i > 0 {
+        let idx = i - 1
+        if context.messages.get_view(idx) is .Some(.User(user)) {
+            let parts: Vec<str> = Vec.new()
+            for block in user.content {
+                match block {
+                    .Text { text } => parts.push(text.clone()),
+                    _ => (),
+                }
+            }
+            return .Some(std.text.join(parts, ""))
+        }
+        i = idx
+    }
+    Option.None
+}
+
+@derive(Copy, Show)
+pub struct Cost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+    pub total_from_provider: bool,
+}
+
+pub fn Cost.zero() -> Cost {
+    Cost {
+        input: 0.0,
+        output: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        total: 0.0,
+        total_from_provider: false,
+    }
+}
+
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_tokens: u64,
+    pub cost: Cost,
+}
+
+pub fn Usage.empty() -> Usage {
+    Usage {
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        total_tokens: 0,
+        cost: Cost.zero(),
+    }
+}
+
+pub fn Usage.estimated_cost(move usage: Usage, model: Model) -> Usage {
+    let cost = Cost {
+        input: usage.input.to_f64() / 1_000_000.0 * model.input_cost_per_million,
+        output: usage.output.to_f64() / 1_000_000.0 * model.output_cost_per_million,
+        cache_read: usage.cache_read.to_f64() / 1_000_000.0 * model.cache_read_cost_per_million,
+        cache_write: usage.cache_write.to_f64() / 1_000_000.0 * model.cache_write_cost_per_million,
+        total: 0.0,
+        total_from_provider: false,
+    }
+    cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write
+    usage.cost = cost
+    if usage.total_tokens == 0 {
+        usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write
+    }
+    usage
+}
+
+pub struct StreamOptions {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub reasoning: Option<ThinkingLevel>,
+    pub session_id: Option<str>,
+    pub cache_retention: Option<str>,
+    pub headers: Vec<(str, str)>,
+    pub metadata_json: str,
+    pub api_key: Option<str>,
+}
+
+pub fn StreamOptions.default() -> StreamOptions {
+    StreamOptions {
+        temperature: .None,
+        max_tokens: .None,
+        reasoning: .None,
+        session_id: .None,
+        cache_retention: .None,
+        headers: Vec.new(),
+        metadata_json: "",
+        api_key: .None,
+    }
+}
+
+pub enum AssistantEvent {
+    Start { partial: AssistantMessage },
+    TextStart { content_index: u64, partial: AssistantMessage },
+    TextDelta { content_index: u64, delta: str, partial: AssistantMessage },
+    TextEnd { content_index: u64, content: str, partial: AssistantMessage },
+    ThinkingStart { content_index: u64, partial: AssistantMessage },
+    ThinkingDelta { content_index: u64, delta: str, partial: AssistantMessage },
+    ThinkingEnd { content_index: u64, content: str, partial: AssistantMessage },
+    ToolCallStart { content_index: u64, partial: AssistantMessage },
+    ToolCallDelta { content_index: u64, delta: str, partial: AssistantMessage },
+    ToolCallEnd { content_index: u64, tool_call: ToolCall, partial: AssistantMessage },
+    Done { reason: StopReason, message: AssistantMessage },
+    Error { reason: StopReason, error: AssistantMessage },
+}
+
+pub struct AssistantStream {
+    pub events: Vec<AssistantEvent>,
+    pub message: AssistantMessage,
+}
+
+pub fn AssistantStream.result(move stream: AssistantStream) -> AssistantMessage {
+    stream.message
+}
+
+pub fn AssistantStream.error_message(move stream: AssistantStream) -> str {
+    stream.message.error_message ?? ""
+}
+
+pub struct TransportRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn TransportRequest.post(move url: str, move headers: Vec<(str, str)>, move body: str) -> TransportRequest {
+    TransportRequest { method: "POST", url, headers, body }
+}
+
+pub struct TransportResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn TransportResponse.ok(move body: str) -> TransportResponse {
+    TransportResponse { status: 200, headers: Vec.new(), body }
+}
+
+pub fn TransportResponse.new(status: u16, move body: str) -> TransportResponse {
+    TransportResponse { status, headers: Vec.new(), body }
+}

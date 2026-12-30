@@ -1,0 +1,294 @@
+namespace pi_ai
+
+priv fn anthropic_system_text(context: Context) -> str {
+    let parts: Vec<str> = Vec.new()
+    match context.system_prompt {
+        .Some(system) => {
+            if !system.is_empty() {
+                parts.push(system.clone())
+            }
+        },
+        .None => (),
+    }
+    for message in context.messages {
+        match message {
+            .System(system) => {
+                if !system.content.is_empty() {
+                    parts.push(system.content.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn anthropic_content_json(content: Vec<Content>, for_assistant: bool) -> str {
+    let blocks: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => blocks.push("{\"type\":\"text\",\"text\":${json_quote(text)}}"),
+            .ToolCall { call } => {
+                if for_assistant {
+                    let args = if call.arguments_json.trim().is_empty() { "{}" } else { call.arguments_json.clone() }
+                    blocks.push("{\"type\":\"tool_use\",\"id\":${json_quote(call.id)},\"name\":${json_quote(call.name)},\"input\":${args}}")
+                }
+            },
+            .Thinking { text, .. } => {
+                if for_assistant {
+                    blocks.push("{\"type\":\"thinking\",\"thinking\":${json_quote(text)}}")
+                }
+            },
+            .Image { .. } => (),
+        }
+    }
+    std.text.join(blocks, ",")
+}
+
+priv fn anthropic_messages_json(context: Context) -> str {
+    let items: Vec<str> = Vec.new()
+    for message in context.messages {
+        match message {
+            .User(user) => {
+                let content = anthropic_content_json(user.content, false)
+                items.push("{\"role\":\"user\",\"content\":[${content}]}")
+            },
+            .Assistant(assistant) => {
+                let content = anthropic_content_json(assistant.content, true)
+                items.push("{\"role\":\"assistant\",\"content\":[${content}]}")
+            },
+            .ToolResult(result) => {
+                let text = content_text(result.content)
+                let error_field = if result.is_error { ",\"is_error\":true" } else { "" }
+                items.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":${json_quote(result.tool_call_id)},\"content\":${json_quote(text)}${error_field}}]}")
+            },
+            .System(_) => (),
+        }
+    }
+    std.text.join(items, ",")
+}
+
+priv fn anthropic_tools_json(tools: Vec<Tool>) -> str {
+    let items: Vec<str> = Vec.new()
+    for tool in tools {
+        items.push("{\"name\":${json_quote(tool.name)},\"description\":${json_quote(tool.description)},\"input_schema\":${tool.parameters_json}}")
+    }
+    std.text.join(items, ",")
+}
+
+pub fn build_anthropic_messages_request(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let base = if model.base_url.is_empty() { "https://api.anthropic.com/v1" } else { model.base_url.trim() }
+    let url = join_url(base, "messages")
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("anthropic-version", "2023-06-01"))
+    match api_key {
+        .Some(key) => headers.push(("x-api-key", key.clone())),
+        .None => (),
+    }
+    for header in options.headers {
+        headers.push(header.clone())
+    }
+
+    let max_tokens = options.max_tokens ?? (if model.max_tokens > 0 { model.max_tokens } else { 4096 })
+    let body = ""
+    body.push("{\"model\":${json_quote(model.id)}")
+    body.push(",\"max_tokens\":${max_tokens}")
+    body.push(",\"stream\":true")
+    let system = anthropic_system_text(context)
+    if !system.is_empty() {
+        body.push(",\"system\":${json_quote(system)}")
+    }
+    body.push(",\"messages\":[${anthropic_messages_json(context)}]")
+    match options.temperature {
+        .Some(value) => body.push(",\"temperature\":${value}"),
+        .None => (),
+    }
+    if !context.tools.is_empty() {
+        body.push(",\"tools\":[${anthropic_tools_json(context.tools)}]")
+    }
+    body.push("}")
+    TransportRequest.post(move url, move headers, move body)
+}
+
+priv fn anthropic_stop_reason(reason: str) -> StopReason {
+    match reason {
+        "max_tokens" => .Length,
+        "tool_use" => .ToolUse,
+        _ => .Stop,
+    }
+}
+
+pub fn parse_anthropic_messages_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
+    let events = sse_data_events(body)
+    let acc = StreamAccumulator.new(model)
+    acc.start()
+
+    let usage = Usage.empty()
+    let stop_reason: StopReason = .Stop
+    let finished = false
+
+    for data in events {
+        if data == "[DONE]" {
+            break
+        }
+        let .Some(value) = json_parse(data) else { continue }
+        let event_type = json_field_str(value, "type") ?? ""
+        match event_type {
+            "message_start" => {
+                match json_get(value, "message") {
+                    .Some(message) => {
+                        match json_get(message, "usage") {
+                            .Some(usage_value) => {
+                                usage.input = json_field_u64(usage_value, "input_tokens") ?? usage.input
+                                usage.output = json_field_u64(usage_value, "output_tokens") ?? usage.output
+                                usage.cache_write = json_field_u64(usage_value, "cache_creation_input_tokens") ?? usage.cache_write
+                                usage.cache_read = json_field_u64(usage_value, "cache_read_input_tokens") ?? usage.cache_read
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "content_block_start" => {
+                let index = json_field_u64(value, "index") ?? 0
+                match json_get(value, "content_block") {
+                    .Some(block) => {
+                        let block_type = json_field_str(block, "type") ?? ""
+                        match block_type {
+                            "text" => acc.text_start(index),
+                            "thinking" => acc.thinking_start(index),
+                            "tool_use" => {
+                                let id = json_field_str(block, "id") ?? ""
+                                let name = json_field_str(block, "name") ?? ""
+                                acc.tool_start(index, id, name)
+                            },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "content_block_delta" => {
+                let index = json_field_u64(value, "index") ?? 0
+                match json_get(value, "delta") {
+                    .Some(delta) => {
+                        let delta_type = json_field_str(delta, "type") ?? ""
+                        match delta_type {
+                            "text_delta" => {
+                                let text = json_field_str(delta, "text") ?? ""
+                                acc.text_delta(index, text)
+                            },
+                            "thinking_delta" => {
+                                let text = json_field_str(delta, "thinking") ?? ""
+                                acc.thinking_delta(index, text)
+                            },
+                            "input_json_delta" => {
+                                let partial = json_field_str(delta, "partial_json") ?? ""
+                                acc.tool_delta(index, partial)
+                            },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            "content_block_stop" => {
+                let index = json_field_u64(value, "index") ?? 0
+                match acc.partial.content.get_cloned(index) {
+                    .Some(.Text { .. }) => acc.text_end(index),
+                    .Some(.Thinking { .. }) => acc.thinking_end(index),
+                    .Some(.ToolCall { call }) => acc.tool_end(index, call),
+                    _ => (),
+                }
+            },
+            "message_delta" => {
+                match json_get(value, "delta") {
+                    .Some(delta) => {
+                        match json_field_str(delta, "stop_reason") {
+                            .Some(reason) => { stop_reason = anthropic_stop_reason(reason) },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                match json_get(value, "usage") {
+                    .Some(usage_value) => {
+                        usage.output = json_field_u64(usage_value, "output_tokens") ?? usage.output
+                    },
+                    .None => (),
+                }
+            },
+            "message_stop" => {
+                finished = true
+            },
+            "error" => {
+                let message = match json_get(value, "error") {
+                    .Some(error) => json_field_str(error, "message") ?? "Anthropic stream error",
+                    .None => "Anthropic stream error",
+                }
+                return error_stream(model, .Error, message)
+            },
+            _ => (),
+        }
+    }
+
+    let content_len = acc.partial.content.len()
+    let i = 0u64
+    while i < content_len {
+        match acc.partial.content.get_cloned(i) {
+            .Some(.ToolCall { call }) => {
+                let arguments_empty = call.arguments_json.is_empty()
+                if arguments_empty {
+                    let with_args = ToolCall {
+                        id: call.id,
+                        name: call.name,
+                        arguments_json: "{}",
+                    }
+                    acc.tool_end(i, with_args)
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    let _ = finished
+    let final_usage = Usage.estimated_cost(move usage, model)
+    acc.finish(stop_reason, move final_usage)
+}
+
+pub fn stream_anthropic_messages(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_anthropic_messages_request(model, context, options, api_key)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => return error_stream(model, .Error, error.message),
+    }
+    if response.status < 200 || response.status >= 300 {
+        let message = provider_error_message(response.status, response.body)
+        return error_stream(model, .Error, move message)
+    }
+    if sse_data_events(response.body).is_empty() {
+        return error_stream(model, .Error, "provider returned no SSE events")
+    }
+    parse_anthropic_messages_sse(model, response.body)
+}
+
+pub fn complete_anthropic_messages(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
+    let stream = stream_anthropic_messages(model, context, options)
+    stream.result()
+}

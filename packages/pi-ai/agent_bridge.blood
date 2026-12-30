@@ -1,0 +1,344 @@
+namespace pi_ai
+
+priv fn bridge_api(spec: agent_core.ModelSpec) -> Api {
+    match spec.api {
+        "openai-responses" => .OpenAiResponses,
+        "anthropic-messages" => .AnthropicMessages,
+        "openai-completions" => .OpenAiCompletions,
+        "faux" => .Faux,
+        _ => {
+            match spec.provider {
+                "openai" => .OpenAiResponses,
+                "anthropic" => .AnthropicMessages,
+                "faux" => .Faux,
+                _ => .OpenAiCompletions,
+            }
+        },
+    }
+}
+
+priv fn bridge_model(spec: agent_core.ModelSpec, thinking_level: agent_core.ThinkingLevel) -> Model {
+    let catalog = builtin_models()
+    match catalog.get_model(spec.provider, spec.id) {
+        .Some(model) => model,
+        .None => {
+            let model = Model.new(spec.provider.clone(), spec.id.clone(), bridge_api(spec))
+            model.name = spec.name.clone()
+            model.max_tokens = if spec.max_tokens > 0 { spec.max_tokens } else { 4096 }
+            model.context_window = if spec.context_window > 0 { spec.context_window } else { 128_000 }
+            model.reasoning = thinking_level != .Off
+            model
+        },
+    }
+}
+
+priv fn bridge_content(blocks: Vec<agent_core.Content>) -> Vec<Content> {
+    let out: Vec<Content> = Vec.new()
+    for block in blocks {
+        match block {
+            .Text { text } => out.push(Content.Text { text: text.clone() }),
+            .Thinking { text, signature } => out.push(Content.Thinking { text: text.clone(), signature: signature.clone() }),
+            .ToolCall { call } => out.push(Content.ToolCall {
+                call: ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                },
+            }),
+            .Image { data, mime_type } => out.push(Content.Image { data: data.clone(), mime_type: mime_type.clone() }),
+        }
+    }
+    out
+}
+
+priv fn bridge_message(move message: agent_core.LlmMessage) -> Message {
+    match move message {
+        .System(m) => Message.System(SystemMessage { content: m.content, timestamp_ms: m.timestamp_ms }),
+        .User(m) => Message.User(UserMessage { content: bridge_content(m.content), timestamp_ms: m.timestamp_ms }),
+        .Assistant(m) => Message.Assistant(AssistantMessage {
+            content: bridge_content(m.content),
+            api: .Faux,
+            provider: m.provider,
+            model: m.model,
+            usage: bridge_usage_to_pi(m.usage),
+            stop_reason: bridge_stop_to_pi(m.stop_reason),
+            error_message: m.error_message,
+            timestamp_ms: m.timestamp_ms,
+        }),
+        .ToolResult(m) => Message.ToolResult(ToolResultMessage {
+            tool_call_id: m.tool_call_id,
+            tool_name: m.tool_name,
+            content: bridge_content(m.content),
+            details: .Null,
+            is_error: m.is_error,
+            timestamp_ms: m.timestamp_ms,
+        }),
+    }
+}
+
+priv fn bridge_stop_to_pi(reason: agent_core.StopReason) -> StopReason {
+    match reason {
+        .Stop => .Stop,
+        .Length => .Length,
+        .ToolUse => .ToolUse,
+        .Error => .Error,
+        .Aborted => .Aborted,
+        .Pending => .Stop,
+    }
+}
+
+priv fn bridge_stop_from_pi(reason: StopReason) -> agent_core.StopReason {
+    match reason {
+        .Stop => .Stop,
+        .Length => .Length,
+        .ToolUse => .ToolUse,
+        .Error => .Error,
+        .Aborted => .Aborted,
+    }
+}
+
+priv fn bridge_usage_to_pi(usage: agent_core.Usage) -> Usage {
+    Usage {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        cache_read: usage.cache_read_tokens,
+        cache_write: usage.cache_write_tokens,
+        total_tokens: usage.total_tokens,
+        cost: Cost {
+            input: usage.cost.input,
+            output: usage.cost.output,
+            cache_read: usage.cost.cache_read,
+            cache_write: usage.cost.cache_write,
+            total: usage.cost.total,
+            total_from_provider: false,
+        },
+    }
+}
+
+priv fn bridge_usage_from_pi(usage: Usage) -> agent_core.Usage {
+    agent_core.Usage {
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+        total_tokens: usage.total_tokens,
+        cost: agent_core.Cost {
+            input: usage.cost.input,
+            output: usage.cost.output,
+            cache_read: usage.cost.cache_read,
+            cache_write: usage.cost.cache_write,
+            total: usage.cost.total,
+        },
+    }
+}
+
+priv fn bridge_context(req: agent_core.ModelRequest) -> Context {
+    let context = Context.new()
+    let messages = req.messages.clone()
+    for message in move messages {
+        context.messages.push(bridge_message(move message))
+    }
+    let tools = req.tools.clone()
+    for spec in move tools {
+        context.tools.push(Tool {
+            name: spec.name,
+            description: spec.description,
+            parameters_json: spec.parameters_json,
+        })
+    }
+    context
+}
+
+priv fn bridge_options(req: agent_core.ModelRequest) -> StreamOptions {
+    let options = StreamOptions.default()
+    options.temperature = req.options.temperature
+    options.max_tokens = req.options.max_tokens
+    options.headers = req.options.headers.clone()
+    options.metadata_json = req.options.metadata_json.clone()
+    options.session_id = req.session_id.clone()
+    if req.thinking_level != .Off {
+        options.reasoning = .Some(switch_thinking(req.thinking_level))
+    }
+    options
+}
+
+priv fn switch_thinking(level: agent_core.ThinkingLevel) -> ThinkingLevel {
+    match level {
+        .Off => .Off,
+        .Minimal => .Minimal,
+        .Low => .Low,
+        .Medium => .Medium,
+        .High => .High,
+        .XHigh => .XHigh,
+        .Max => .Max,
+    }
+}
+
+priv fn bridge_content_from_pi(blocks: Vec<Content>) -> Vec<agent_core.Content> {
+    let out: Vec<agent_core.Content> = Vec.new()
+    for block in blocks {
+        match block {
+            .Text { text } => out.push(agent_core.Content.Text { text: text.clone() }),
+            .Thinking { text, signature } => out.push(agent_core.Content.Thinking { text: text.clone(), signature: signature.clone() }),
+            .ToolCall { call } => out.push(agent_core.Content.ToolCall {
+                call: agent_core.ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                },
+            }),
+            .Image { data, mime_type } => out.push(agent_core.Content.Image { data: data.clone(), mime_type: mime_type.clone() }),
+        }
+    }
+    out
+}
+
+priv fn bridge_assistant_message(
+    model_spec: agent_core.ModelSpec,
+    message: AssistantMessage,
+) -> agent_core.AssistantMessage {
+    let stop_reason = bridge_stop_from_pi(message.stop_reason)
+    let out = agent_core.AssistantMessage.empty(model_spec.clone(), stop_reason)
+    out.content = bridge_content_from_pi(message.content)
+    out.error_message = message.error_message.clone()
+    out.usage = bridge_usage_from_pi(message.usage)
+    out.model = message.model.clone()
+    out.provider = message.provider.clone()
+    out.timestamp_ms = message.timestamp_ms
+    out
+}
+
+priv fn bridge_tool_call_at(partial: AssistantMessage, index: u64) -> Option<ToolCall> {
+    match partial.content.get_view(index) {
+        .Some(.ToolCall { call }) => .Some(call.clone()),
+        _ => .None,
+    }
+}
+
+priv fn bridge_stream_chunks(
+    model_spec: agent_core.ModelSpec,
+    stream: AssistantStream,
+) -> Vec<agent_core.ModelChunk> {
+    let chunks: Vec<agent_core.ModelChunk> = Vec.new()
+    let message = stream.message.clone()
+    let mut_final_seen = false
+    for event in stream.events {
+        match event {
+            .Start { .. } => (),
+            .TextStart { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .TextStart { index: content_index },
+            }),
+            .TextDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .Text { index: content_index, delta: delta.clone() },
+            }),
+            .TextEnd { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .TextEnd { index: content_index },
+            }),
+            .ThinkingStart { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .ThinkingStart { index: content_index },
+            }),
+            .ThinkingDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .Thinking { index: content_index, delta: delta.clone() },
+            }),
+            .ThinkingEnd { content_index, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .ThinkingEnd { index: content_index },
+            }),
+            .ToolCallStart { content_index, partial } => {
+                match bridge_tool_call_at(partial, content_index) {
+                    .Some(call) => chunks.push(agent_core.ModelChunk.Delta {
+                        delta: .ToolCallStart { index: content_index, id: call.id, name: call.name },
+                    }),
+                    .None => (),
+                }
+            },
+            .ToolCallDelta { content_index, delta, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .ToolCallDelta { index: content_index, delta: delta.clone() },
+            }),
+            .ToolCallEnd { content_index, tool_call, .. } => chunks.push(agent_core.ModelChunk.Delta {
+                delta: .ToolCallEnd {
+                    index: content_index,
+                    tool_call: agent_core.ToolCall {
+                        id: tool_call.id,
+                        name: tool_call.name,
+                        arguments_json: tool_call.arguments_json,
+                    },
+                },
+            }),
+            .Done { message: final_message, .. } => {
+                chunks.push(agent_core.ModelChunk.Final {
+                    message: bridge_assistant_message(model_spec, final_message),
+                })
+                mut_final_seen = true
+            },
+            .Error { error, .. } => {
+                chunks.push(agent_core.ModelChunk.Final {
+                    message: bridge_assistant_message(model_spec, error),
+                })
+                mut_final_seen = true
+            },
+        }
+    }
+    if !mut_final_seen {
+        chunks.push(agent_core.ModelChunk.Final {
+            message: bridge_assistant_message(model_spec, message),
+        })
+    }
+    chunks
+}
+
+priv struct BridgeStream {
+    chunks: Vec<agent_core.ModelChunk>,
+    index: u64,
+}
+
+priv struct BridgeState {
+    streams: Map<u64, BridgeStream>,
+    next_id: u64,
+}
+
+priv fn bridge_state_new() -> std.sync.Mutex<BridgeState> {
+    std.sync.Mutex.new(BridgeState { streams: Map.new(), next_id: 0 })
+}
+
+/// Adapter exposing `pi_ai` models as the `agent_core.Model` effect.
+/// Provide `pi_ai.Transport.*`, `pi_ai.Auth.*`, `pi_ai.FauxProvider.*` and this layer.
+pub layer PiModel: agent_core.Model needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    let state: std.sync.Mutex<BridgeState> = bridge_state_new()
+
+    fn open(req: agent_core.ModelRequest) -> agent_core.ModelTurn fails { agent_core.AgentError } {
+        let model_spec = req.model.clone()
+        let pi_model = bridge_model(model_spec.clone(), req.thinking_level)
+        let context = bridge_context(req)
+        let options = bridge_options(req)
+        let stream = stream_simple(pi_model, context, options)
+        let chunks = bridge_stream_chunks(model_spec, stream)
+        let id = std.sync.Mutex.with<BridgeState, u64>(state, |mut st: BridgeState| -> u64 {
+            let id = st.next_id
+            st.next_id += 1
+            st.streams.insert(id, BridgeStream { chunks, index: 0 })
+            id
+        })
+        agent_core.ModelTurn { id }
+    }
+
+    fn next(turn: agent_core.ModelTurn) -> Option<agent_core.ModelChunk> fails { agent_core.AgentError } {
+        std.sync.Mutex.with<BridgeState, Option<agent_core.ModelChunk>>(state, |mut st: BridgeState| -> Option<agent_core.ModelChunk> {
+            let .Some(stream) = st.streams.lookup(turn.id) else { return Option.None }
+            if stream.index >= stream.chunks.len() {
+                return Option.None
+            }
+            let chunk = stream.chunks.get_cloned(stream.index) ?? agent_core.ModelChunk.Delta {
+                delta: .TextStart { index: 0 },
+            }
+            stream.index += 1
+            st.streams.insert(turn.id, move stream)
+            Option.Some(chunk)
+        })
+    }
+
+    fn close(turn: agent_core.ModelTurn) {
+        std.sync.Mutex.with<BridgeState, ()>(state, |mut st: BridgeState| {
+            let _ = st.streams.remove(turn.id)
+        })
+    }
+}

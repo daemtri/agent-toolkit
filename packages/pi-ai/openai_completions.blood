@@ -1,0 +1,293 @@
+namespace pi_ai
+
+priv fn oai_messages_json(context: Context) -> str {
+    let items: Vec<str> = Vec.new()
+    match context.system_prompt {
+        .Some(system) => items.push("{\"role\":\"system\",\"content\":${json_quote(system)}}"),
+        .None => (),
+    }
+    for message in context.messages {
+        match message {
+            .System(system) => {
+                items.push("{\"role\":\"system\",\"content\":${json_quote(system.content)}}")
+            },
+            .User(user) => {
+                let text = content_text(user.content)
+                items.push("{\"role\":\"user\",\"content\":${json_quote(text)}}")
+            },
+            .Assistant(assistant) => {
+                let text = content_text(assistant.content)
+                let call_items: Vec<str> = Vec.new()
+                for block in assistant.content {
+                    match block {
+                        .ToolCall { call } => {
+                            call_items.push("{\"id\":${json_quote(call.id)},\"type\":\"function\",\"function\":{\"name\":${json_quote(call.name)},\"arguments\":${json_quote(call.arguments_json)}}}")
+                        },
+                        _ => (),
+                    }
+                }
+                if call_items.is_empty() {
+                    items.push("{\"role\":\"assistant\",\"content\":${json_quote(text)}}")
+                } else {
+                    let calls = std.text.join(call_items, ",")
+                    items.push("{\"role\":\"assistant\",\"content\":${json_quote(text)},\"tool_calls\":[${calls}]}")
+                }
+            },
+            .ToolResult(result) => {
+                let text = content_text(result.content)
+                items.push("{\"role\":\"tool\",\"tool_call_id\":${json_quote(result.tool_call_id)},\"content\":${json_quote(text)}}")
+            },
+        }
+    }
+    std.text.join(items, ",")
+}
+
+priv fn oai_tools_json(tools: Vec<Tool>) -> str {
+    let items: Vec<str> = Vec.new()
+    for tool in tools {
+        items.push("{\"type\":\"function\",\"function\":{\"name\":${json_quote(tool.name)},\"description\":${json_quote(tool.description)},\"parameters\":${tool.parameters_json}}}")
+    }
+    std.text.join(items, ",")
+}
+
+pub fn build_openai_completions_request(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+    api_key: Option<str>,
+) -> TransportRequest {
+    let base = if model.base_url.is_empty() { "https://api.openai.com/v1" } else { model.base_url.trim() }
+    let url = join_url(base, "chat/completions")
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/json"))
+    match api_key {
+        .Some(key) => headers.push(("Authorization", "Bearer ${key}")),
+        .None => (),
+    }
+    for header in options.headers {
+        headers.push(header.clone())
+    }
+
+    let body = ""
+    body.push("{\"model\":${json_quote(model.id)}")
+    body.push(",\"messages\":[${oai_messages_json(context)}]")
+    body.push(",\"stream\":true")
+    body.push(",\"stream_options\":{\"include_usage\":true}")
+    match options.temperature {
+        .Some(value) => body.push(",\"temperature\":${value}"),
+        .None => (),
+    }
+    match options.max_tokens {
+        .Some(value) => body.push(",\"max_tokens\":${value}"),
+        .None => (),
+    }
+    if !context.tools.is_empty() {
+        body.push(",\"tools\":[${oai_tools_json(context.tools)}]")
+    }
+    body.push("}")
+    TransportRequest.post(move url, move headers, move body)
+}
+
+pub fn provider_error_message(status: u16, body: str) -> str {
+    match json_parse(body) {
+        .Some(value) => {
+            match json_get(value, "error") {
+                .Some(error) => {
+                    let message = json_field_str(error, "message") ?? ""
+                    if !message.is_empty() {
+                        return "HTTP ${status}: ${message}"
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let trimmed = body.trim()
+    if !trimmed.is_empty() {
+        return "HTTP ${status}: ${trimmed}"
+    }
+    "HTTP ${status}"
+}
+
+priv fn map_finish_reason(reason: str) -> StopReason {
+    match reason {
+        "length" => .Length,
+        "tool_calls" => .ToolUse,
+        "function_call" => .ToolUse,
+        _ => .Stop,
+    }
+}
+
+priv fn parse_usage_from_value(value: std.json.Value) -> Usage {
+    let usage = Usage.empty()
+    usage.input = json_field_u64(value, "prompt_tokens") ?? 0
+    usage.output = json_field_u64(value, "completion_tokens") ?? 0
+    usage.total_tokens = json_field_u64(value, "total_tokens") ?? 0
+    match json_get(value, "prompt_tokens_details") {
+        .Some(details) => {
+            usage.cache_read = json_field_u64(details, "cached_tokens") ?? 0
+        },
+        .None => (),
+    }
+    usage
+}
+
+pub fn parse_openai_completions_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
+    let events = sse_data_events(body)
+    let acc = StreamAccumulator.new(model)
+    acc.start()
+
+    let next_index: u64 = 0
+    let text_index: Option<u64> = .None
+    let thinking_index: Option<u64> = .None
+    let tool_indices: Map<u64, u64> = Map.new()
+    let final_usage: Option<Usage> = .None
+    let stop_reason: StopReason = .Stop
+
+    for data in events {
+        if data == "[DONE]" {
+            break
+        }
+        let .Some(value) = json_parse(data) else { continue }
+        if json_get(value, "error") is .Some(error) {
+            let message = json_field_str(error, "message") ?? "OpenAI stream error"
+            return error_stream(model, .Error, move message)
+        }
+        if json_get(value, "usage") is .Some(usage_value) {
+            final_usage = .Some(parse_usage_from_value(usage_value))
+        }
+        let .Some(choices) = json_get(value, "choices") else { continue }
+        let .Some(choice) = json_at(choices, 0) else { continue }
+        if json_field_str(choice, "finish_reason") is .Some(reason) {
+            stop_reason = map_finish_reason(reason)
+        }
+        let .Some(delta) = json_get(choice, "delta") else { continue }
+
+        match json_field_str(delta, "reasoning_content") {
+            .Some(thinking) => {
+                if thinking_index is .None {
+                    let idx = next_index
+                    next_index += 1
+                    thinking_index = .Some(idx)
+                    acc.thinking_start(idx)
+                }
+                let idx = thinking_index ?? 0
+                acc.thinking_delta(idx, thinking)
+            },
+            .None => (),
+        }
+        match json_field_str(delta, "content") {
+            .Some(text) => {
+                if text_index is .None {
+                    let idx = next_index
+                    next_index += 1
+                    text_index = .Some(idx)
+                    acc.text_start(idx)
+                }
+                let idx = text_index ?? 0
+                acc.text_delta(idx, text)
+            },
+            .None => (),
+        }
+
+        match json_get(delta, "tool_calls") {
+            .Some(calls) => {
+                let j = 0u64
+                let more = true
+                while more {
+                    match json_at(calls, j) {
+                        .Some(tool_call) => {
+                            let tool_key = json_field_u64(tool_call, "index") ?? 0
+                            let content_index = match tool_indices.lookup(tool_key) {
+                                .Some(existing) => existing,
+                                .None => {
+                                    let idx = next_index
+                                    next_index += 1
+                                    tool_indices.insert(tool_key, idx)
+                                    let id = json_field_str(tool_call, "id") ?? ""
+                                    let name = match json_get(tool_call, "function") {
+                                        .Some(function) => json_field_str(function, "name") ?? "",
+                                        .None => "",
+                                    }
+                                    acc.tool_start(idx, id, name)
+                                    idx
+                                },
+                            }
+                            match json_get(tool_call, "function") {
+                                .Some(function) => {
+                                    match json_field_str(function, "arguments") {
+                                        .Some(arguments) => {
+                                            if !arguments.is_empty() {
+                                                acc.tool_delta(content_index, arguments)
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                            j += 1
+                        },
+                        .None => {
+                            more = false
+                        },
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    if thinking_index is .Some(idx) {
+        acc.thinking_end(idx)
+    }
+    if text_index is .Some(idx) {
+        acc.text_end(idx)
+    }
+    let content_len = acc.partial.content.len()
+    let i = 0u64
+    while i < content_len {
+        match acc.partial.content.get_cloned(i) {
+            .Some(.ToolCall { call }) => {
+                acc.tool_end(i, call)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+
+    let raw_usage = final_usage ?? Usage.empty()
+    let usage = Usage.estimated_cost(move raw_usage, model)
+    acc.finish(stop_reason, move usage)
+}
+
+pub fn stream_openai_completions(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
+    let api_key = resolve_api_key(model, options)
+    let request = build_openai_completions_request(model, context, options, api_key)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => return error_stream(model, .Error, error.message),
+    }
+    if response.status < 200 || response.status >= 300 {
+        let message = provider_error_message(response.status, response.body)
+        return error_stream(model, .Error, move message)
+    }
+    if sse_data_events(response.body).is_empty() {
+        return error_stream(model, .Error, "provider returned no SSE events")
+    }
+    parse_openai_completions_sse(model, response.body)
+}
+
+pub fn complete_openai_completions(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, std.sys.Clock } {
+    let stream = stream_openai_completions(model, context, options)
+    stream.result()
+}

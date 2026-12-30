@@ -1,0 +1,93 @@
+namespace pi_ai
+
+pub layer FauxProvider.Echo: FauxProvider needs { std.sys.Clock } {
+    fn respond(model: Model, context: Context) -> AssistantMessage {
+        let text = context.last_user_text() ?? ""
+        let content: Vec<Content> = Vec.new()
+        content.push(Content.Text { text: "faux: ${text}" })
+        AssistantMessage {
+            content,
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            usage: Usage.empty(),
+            stop_reason: .Stop,
+            error_message: .None,
+            timestamp_ms: now_ms(),
+        }
+    }
+}
+
+priv fn faux_scripted_state_new(move script: Vec<AssistantMessage>) -> std.sync.Mutex<Vec<AssistantMessage>> {
+    std.sync.Mutex.new(script)
+}
+
+/// Replays scripted assistant messages in order.
+pub layer FauxProvider.Scripted(move script: Vec<AssistantMessage>): FauxProvider needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Vec<AssistantMessage>> = faux_scripted_state_new(move script)
+
+    fn respond(model: Model, _context: Context) -> AssistantMessage {
+        let next = std.sync.Mutex.with<Vec<AssistantMessage>, Option<AssistantMessage>>(state, |mut scripted: Vec<AssistantMessage>| -> Option<AssistantMessage> {
+            scripted.try_remove(0)
+        })
+        let .Some(message) = next else {
+            return AssistantMessage {
+                content: Vec.new(),
+                api: model.api,
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                usage: Usage.empty(),
+                stop_reason: .Error,
+                error_message: .Some("faux script exhausted"),
+                timestamp_ms: now_ms(),
+            }
+        }
+        message.api = model.api
+        message.provider = model.provider.clone()
+        message.model = model.id.clone()
+        if message.timestamp_ms == 0 {
+            message.timestamp_ms = now_ms()
+        }
+        message
+    }
+}
+
+pub fn stream_faux(model: Model, context: Context, _options: StreamOptions) -> AssistantStream needs { FauxProvider, std.sys.Clock } {
+    let message = FauxProvider.respond(model, context)
+    if message.stop_reason == .Error || message.stop_reason == .Aborted {
+        let error_message = message.error_message ?? "faux provider error"
+        return error_stream(model, message.stop_reason, move error_message)
+    }
+    let acc = StreamAccumulator.new(model)
+    acc.start()
+    let content = message.content.clone()
+    let mut_index = 0
+    for block in move content {
+        match move block {
+            .Text { text } => {
+                acc.text_start(mut_index)
+                if !text.is_empty() {
+                    acc.text_delta(mut_index, text)
+                }
+                acc.text_end(mut_index)
+            },
+            .Thinking { text, .. } => {
+                acc.thinking_start(mut_index)
+                if !text.is_empty() {
+                    acc.thinking_delta(mut_index, text)
+                }
+                acc.thinking_end(mut_index)
+            },
+            .ToolCall { call } => {
+                acc.tool_start(mut_index, call.id.clone(), call.name.clone())
+                if !call.arguments_json.is_empty() {
+                    acc.tool_delta(mut_index, call.arguments_json.clone())
+                }
+                acc.tool_end(mut_index, call)
+            },
+            .Image { .. } => (),
+        }
+        mut_index += 1
+    }
+    acc.finish(message.stop_reason, message.usage.clone())
+}

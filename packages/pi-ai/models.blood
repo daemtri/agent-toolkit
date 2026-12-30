@@ -1,0 +1,164 @@
+namespace pi_ai
+
+pub struct Provider {
+    pub name: str,
+    pub models: Vec<Model>,
+}
+
+pub fn Provider.new(move name: str, move models: Vec<Model>) -> Provider {
+    Provider { name, models }
+}
+
+pub struct Models {
+    pub providers: Vec<Provider>,
+}
+
+pub fn create_models() -> Models {
+    Models { providers: Vec.new() }
+}
+
+pub fn Models.add_provider(mut models: Models, move provider: Provider) {
+    models.providers.push(provider)
+}
+
+pub fn Models.get_model(models: Models, provider: str, id: str) -> Option<Model> {
+    for entry in models.providers {
+        if entry.name == provider {
+            for model in entry.models {
+                if model.id == id {
+                    return .Some(model.clone())
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Models.models_for(models: Models, provider: str) -> Vec<Model> {
+    for entry in models.providers {
+        if entry.name == provider {
+            return entry.models.clone()
+        }
+    }
+    Vec.new()
+}
+
+pub fn Models.all_models(models: Models) -> Vec<Model> {
+    let out: Vec<Model> = Vec.new()
+    for entry in models.providers {
+        for model in entry.models {
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+pub fn Models.stream_simple(
+    _models: Models,
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    stream_simple(model, context, options)
+}
+
+pub fn Models.complete_simple(
+    _models: Models,
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    complete_simple(model, context, options)
+}
+
+pub fn stream_simple(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantStream needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    match model.api {
+        .OpenAiCompletions => stream_openai_completions(model, context, options),
+        .OpenAiResponses => stream_openai_responses(model, context, options),
+        .AnthropicMessages => stream_anthropic_messages(model, context, options),
+        .Faux => stream_faux(model, context, options),
+    }
+}
+
+pub fn complete_simple(
+    model: Model,
+    context: Context,
+    options: StreamOptions,
+) -> AssistantMessage needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+    let stream = stream_simple(model, context, options)
+    stream.result()
+}
+
+priv fn catalog_model(
+    provider: str,
+    id: str,
+    api: Api,
+    base_url: str,
+    context_window: u64,
+    max_tokens: u64,
+    input_cost: f64,
+    output_cost: f64,
+    cache_read_cost: f64,
+    cache_write_cost: f64,
+    reasoning: bool,
+) -> Model {
+    let model = Model.new(provider, id, api)
+    model.name = model.id.clone()
+    model.base_url = base_url.clone()
+    model.context_window = context_window
+    model.max_tokens = max_tokens
+    model.input_cost_per_million = input_cost
+    model.output_cost_per_million = output_cost
+    model.cache_read_cost_per_million = cache_read_cost
+    model.cache_write_cost_per_million = cache_write_cost
+    model.reasoning = reasoning
+    model
+}
+
+pub fn openai_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("openai", "gpt-4o-mini", .OpenAiResponses, "https://api.openai.com/v1", 128_000, 16_384, 0.15, 0.60, 0.075, 0.0, false))
+    models.push(catalog_model("openai", "gpt-4o", .OpenAiResponses, "https://api.openai.com/v1", 128_000, 16_384, 2.50, 10.0, 1.25, 0.0, false))
+    Provider.new("openai", move models)
+}
+
+pub fn anthropic_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("anthropic", "claude-sonnet-4-6", .AnthropicMessages, "https://api.anthropic.com/v1", 200_000, 8192, 3.0, 15.0, 0.30, 3.75, true))
+    models.push(catalog_model("anthropic", "claude-haiku-4-5", .AnthropicMessages, "https://api.anthropic.com/v1", 200_000, 8192, 1.0, 5.0, 0.10, 1.25, false))
+    Provider.new("anthropic", move models)
+}
+
+pub fn deepseek_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("deepseek", "deepseek-chat", .OpenAiCompletions, "https://api.deepseek.com/v1", 64_000, 8192, 0.27, 1.10, 0.07, 0.0, false))
+    models.push(catalog_model("deepseek", "deepseek-reasoner", .OpenAiCompletions, "https://api.deepseek.com/v1", 64_000, 8192, 0.55, 2.19, 0.14, 0.0, true))
+    Provider.new("deepseek", move models)
+}
+
+pub fn openrouter_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("openrouter", "openai/gpt-4o-mini", .OpenAiCompletions, "https://openrouter.ai/api/v1", 128_000, 16_384, 0.15, 0.60, 0.075, 0.0, false))
+    models.push(catalog_model("openrouter", "anthropic/claude-sonnet-4", .OpenAiCompletions, "https://openrouter.ai/api/v1", 200_000, 8192, 3.0, 15.0, 0.30, 0.0, true))
+    Provider.new("openrouter", move models)
+}
+
+pub fn faux_provider() -> Provider {
+    let models: Vec<Model> = Vec.new()
+    models.push(catalog_model("faux", "faux-echo", .Faux, "", 128_000, 4096, 0.0, 0.0, 0.0, 0.0, false))
+    Provider.new("faux", move models)
+}
+
+pub fn builtin_models() -> Models {
+    let models = create_models()
+    models.add_provider(openai_provider())
+    models.add_provider(anthropic_provider())
+    models.add_provider(deepseek_provider())
+    models.add_provider(openrouter_provider())
+    models.add_provider(faux_provider())
+    models
+}
