@@ -1,0 +1,189 @@
+namespace mcp
+
+test "jsonrpc request response and error codecs" {
+    let params = json_parse_value("{\"q\":\"x\"}") ?? std.json.Value.Null
+    let request_json = jsonrpc_request_to_json(JsonRpcRequest.new(7, "tools/call", params.clone()))
+    let parsed_request = jsonrpc_request_from_json(request_json) ?? JsonRpcRequest.no_params(0, "")
+    assert parsed_request.id is .Some(7)
+    assert parsed_request.method == "tools/call"
+    assert parsed_request.params is .Some(_)
+
+    let notification_json = jsonrpc_request_to_json(JsonRpcRequest.notification("notifications/initialized", json_empty_object()))
+    let parsed_notification = jsonrpc_request_from_json(notification_json) ?? JsonRpcRequest.no_params(0, "")
+    assert parsed_notification.id is .None
+    assert parsed_notification.method == "notifications/initialized"
+    assert !notification_json.contains("\"id\"")
+
+    let response_json = jsonrpc_response_to_json(JsonRpcResponse.ok(7, params.clone()))
+    let parsed_response = jsonrpc_response_from_json(response_json) ?? JsonRpcResponse.failure(0, JsonRpcError.new(0, ""))
+    assert JsonRpcResponse.is_ok(parsed_response)
+    assert parsed_response.id is .Some(7)
+    assert parsed_response.result is .Some(_)
+
+    let rpc_error = JsonRpcError.new(-32601, "Method not found")
+    rpc_error.data = .Some(params.clone())
+    let error_json = jsonrpc_response_to_json(JsonRpcResponse.failure(8, rpc_error))
+    let parsed_error = jsonrpc_response_from_json(error_json) ?? JsonRpcResponse.ok(0, params.clone())
+    assert !JsonRpcResponse.is_ok(parsed_error)
+    match parsed_error.error {
+        .Some(error) => {
+            assert error.code == -32601
+            assert error.message == "Method not found"
+            assert error.data is .Some(_)
+        },
+        .None => assert false,
+    }
+
+    assert jsonrpc_request_from_json("not json") is .None
+    assert jsonrpc_request_from_json("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}") is .None
+    assert jsonrpc_request_from_json("{\"jsonrpc\":\"2.0\",\"id\":1}") is .None
+    assert jsonrpc_response_from_json("{\"jsonrpc\":\"2.0\",\"id\":1}") is .None
+    assert jsonrpc_response_from_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{\"code\":1,\"message\":\"x\"}}") is .None
+}
+
+test "mcp in-memory client initializes lists tools and calls tools" {
+    let responses: Vec<str> = Vec.new()
+    responses.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"demo-server\",\"version\":\"1.2.3\"}}}")
+    responses.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"Search records\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}},{\"name\":\"echo\",\"description\":\"Echo text\"}]}}")
+    responses.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"mimeType\":\"image/jpeg\",\"blob\":\"YmxvYg==\"}}],\"structuredContent\":{\"ok\":true},\"isError\":false}}")
+    responses.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"failed\"}],\"isError\":true}}")
+    responses.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"Method not found\",\"data\":{\"method\":\"missing\"}}}")
+
+    provide { InMemoryTransport(move responses) } {
+        let client = McpClient.new()
+        let info = McpClient.initialize(mut client)?
+        assert info.protocol_version == "2025-03-26"
+        assert info.server_name == "demo-server"
+        assert info.server_version == "1.2.3"
+        assert info.capabilities_json.contains("\"tools\"")
+        assert McpTransportProbe.requests().len() == 1
+        assert McpTransportProbe.notifications().len() == 1
+        assert McpTransportProbe.notifications()[0].contains("notifications/initialized")
+
+        let tools = McpClient.list_tools(mut client)?
+        assert tools.len() == 2
+        assert tools[0].name == "search"
+        assert tools[0].description == "Search records"
+        assert tools[0].input_schema_json.contains("\"q\"")
+        assert tools[1].name == "echo"
+        assert tools[1].input_schema_json == "{}"
+
+        let result = McpClient.call_tool(mut client, "search", "{\"q\":\"needle\"}")?
+        assert !result.is_error
+        assert result.content.len() == 3
+        assert result.content[0].kind == "text"
+        assert result.content[0].text == "hello"
+        assert result.content[1].kind == "image"
+        assert result.content[1].data == "aGVsbG8="
+        assert result.content[1].mime_type == "image/png"
+        assert result.content[2].kind == "resource"
+        assert result.content[2].data == "YmxvYg=="
+        assert result.content[2].mime_type == "image/jpeg"
+        assert result.structured_content is .Some(_)
+
+        let agent_result = to_agent_tool_result(result)
+        assert agent_result.content.len() == 3
+        assert !agent_result.is_error
+        assert agent_result.structured_content is .Some(_)
+        match agent_result.content[0] {
+            .Text { text } => assert text == "hello",
+            _ => assert false,
+        }
+        match agent_result.content[1] {
+            .Image { data, mime_type } => {
+                assert data == "aGVsbG8="
+                assert mime_type == "image/png"
+            },
+            _ => assert false,
+        }
+        match agent_result.content[2] {
+            .Image { data, mime_type } => {
+                assert data == "YmxvYg=="
+                assert mime_type == "image/jpeg"
+            },
+            _ => assert false,
+        }
+
+        let failed_result = McpClient.call_tool(mut client, "echo", "{}")?
+        assert failed_result.is_error
+        assert failed_result.content[0].text == "failed"
+        let failed_agent = to_agent_tool_result(failed_result)
+        assert failed_agent.is_error
+
+        let outcome = try McpClient.call_tool(mut client, "missing", "{}")
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert error.code == -32601
+                assert error.message == "Method not found"
+            },
+        }
+
+        let requests = McpTransportProbe.requests()
+        assert requests.len() == 5
+        let first = jsonrpc_request_from_json(requests[0]) ?? JsonRpcRequest.no_params(0, "")
+        assert first.id is .Some(1)
+        assert first.method == "initialize"
+        let second = jsonrpc_request_from_json(requests[1]) ?? JsonRpcRequest.no_params(0, "")
+        assert second.id is .Some(2)
+        assert second.method == "tools/list"
+        let third = jsonrpc_request_from_json(requests[2]) ?? JsonRpcRequest.no_params(0, "")
+        assert third.id is .Some(3)
+        assert third.method == "tools/call"
+        assert requests[2].contains("\"name\":\"search\"")
+        assert requests[2].contains("\"q\":\"needle\"")
+        let fifth = jsonrpc_request_from_json(requests[4]) ?? JsonRpcRequest.no_params(0, "")
+        assert fifth.id is .Some(5)
+    }
+}
+
+test "mcp client reports validation transport and protocol errors" {
+    let empty: Vec<str> = Vec.new()
+    provide { InMemoryTransport(move empty) } {
+        let client = McpClient.new()
+        let invalid_args = try McpClient.call_tool(mut client, "search", "not json")
+        match invalid_args {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("invalid MCP tool arguments JSON"),
+        }
+        assert McpTransportProbe.requests().len() == 0
+
+        let non_object_args = try McpClient.call_tool(mut client, "search", "[]")
+        match non_object_args {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("must be a JSON object"),
+        }
+        assert McpTransportProbe.requests().len() == 0
+
+        let outcome = try McpClient.initialize(mut client)
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert error.code == -32000
+                assert error.message.contains("no scripted response")
+            },
+        }
+    }
+
+    let wrong_id: Vec<str> = Vec.new()
+    wrong_id.push("{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}")
+    provide { InMemoryTransport(move wrong_id) } {
+        let client = McpClient.new()
+        let outcome = try McpClient.initialize(mut client)
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("id mismatch"),
+        }
+    }
+
+    let malformed: Vec<str> = Vec.new()
+    malformed.push("not json")
+    provide { InMemoryTransport(move malformed) } {
+        let client = McpClient.new()
+        let outcome = try McpClient.initialize(mut client)
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("invalid JSON-RPC response"),
+        }
+    }
+}

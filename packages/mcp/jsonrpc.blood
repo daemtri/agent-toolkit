@@ -1,0 +1,241 @@
+namespace mcp
+
+pub fn json_parse_value(text: str) -> Option<std.json.Value> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn json_get_value(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+pub fn json_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+pub fn json_field_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+pub fn json_field_i64(value: std.json.Value, key: str) -> Option<i64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_i64(),
+        .None => Option.None,
+    }
+}
+
+pub fn json_field_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => Option.None,
+    }
+}
+
+priv fn j_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn j_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn j_field_str(key: str, value: str) -> str {
+    let out = j_quote(key)
+    out.push(":")
+    out.push(j_quote(value))
+    out
+}
+
+priv fn j_field_raw(key: str, raw: str) -> str {
+    let out = j_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+pub struct JsonRpcRequest {
+    pub id: Option<u64>,
+    pub method: str,
+    pub params: Option<std.json.Value>,
+}
+
+pub fn JsonRpcRequest.new(id: u64, move method: str, move params: std.json.Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        id: Option.Some(id),
+        method,
+        params: Option.Some(params),
+    }
+}
+
+pub fn JsonRpcRequest.no_params(id: u64, move method: str) -> JsonRpcRequest {
+    JsonRpcRequest {
+        id: Option.Some(id),
+        method,
+        params: Option.None,
+    }
+}
+
+pub fn JsonRpcRequest.notification(move method: str, move params: std.json.Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        id: Option.None,
+        method,
+        params: Option.Some(params),
+    }
+}
+
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<std.json.Value>,
+}
+
+pub fn JsonRpcError.new(code: i64, move message: str) -> JsonRpcError {
+    JsonRpcError {
+        code,
+        message,
+        data: Option.None,
+    }
+}
+
+pub struct JsonRpcResponse {
+    pub id: Option<u64>,
+    pub result: Option<std.json.Value>,
+    pub error: Option<JsonRpcError>,
+}
+
+pub fn JsonRpcResponse.ok(id: u64, move result: std.json.Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        id: Option.Some(id),
+        result: Option.Some(result),
+        error: Option.None,
+    }
+}
+
+pub fn JsonRpcResponse.failure(id: u64, move error: JsonRpcError) -> JsonRpcResponse {
+    JsonRpcResponse {
+        id: Option.Some(id),
+        result: Option.None,
+        error: Option.Some(error),
+    }
+}
+
+pub fn JsonRpcResponse.is_ok(response: JsonRpcResponse) -> bool {
+    response.error is .None && response.result is .Some(_)
+}
+
+pub fn jsonrpc_request_to_json(request: JsonRpcRequest) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_str("jsonrpc", "2.0"))
+    match request.id {
+        .Some(id) => parts.push(j_field_raw("id", "${id}")),
+        .None => (),
+    }
+    parts.push(j_field_str("method", request.method))
+    match request.params.clone() {
+        .Some(params) => parts.push(j_field_raw("params", std.json.Value.encode(params))),
+        .None => (),
+    }
+    j_object(parts)
+}
+
+priv fn jsonrpc_error_to_json(error: JsonRpcError) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_raw("code", "${error.code}"))
+    parts.push(j_field_str("message", error.message))
+    match error.data {
+        .Some(data) => parts.push(j_field_raw("data", std.json.Value.encode(data))),
+        .None => (),
+    }
+    j_object(parts)
+}
+
+pub fn jsonrpc_response_to_json(response: JsonRpcResponse) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(j_field_str("jsonrpc", "2.0"))
+    match response.id {
+        .Some(id) => parts.push(j_field_raw("id", "${id}")),
+        .None => parts.push(j_field_raw("id", "null")),
+    }
+    match response.result.clone() {
+        .Some(result) => parts.push(j_field_raw("result", std.json.Value.encode(result))),
+        .None => (),
+    }
+    match response.error {
+        .Some(error) => parts.push(j_field_raw("error", jsonrpc_error_to_json(error))),
+        .None => (),
+    }
+    j_object(parts)
+}
+
+pub fn jsonrpc_request_from_json(text: str) -> Option<JsonRpcRequest> {
+    let .Some(root) = json_parse_value(text) else { return Option.None }
+    if !root.is_object() {
+        return Option.None
+    }
+    let version = json_field_str(root, "jsonrpc") ?? ""
+    if version != "2.0" {
+        return Option.None
+    }
+    let method = json_field_str(root, "method") ?? ""
+    if method.is_empty() {
+        return Option.None
+    }
+    Option.Some(JsonRpcRequest {
+        id: json_field_u64(root, "id"),
+        method,
+        params: json_get_value(root, "params"),
+    })
+}
+
+pub fn jsonrpc_response_from_json(text: str) -> Option<JsonRpcResponse> {
+    let .Some(root) = json_parse_value(text) else { return Option.None }
+    if !root.is_object() {
+        return Option.None
+    }
+    let version = json_field_str(root, "jsonrpc") ?? ""
+    if version != "2.0" {
+        return Option.None
+    }
+    let result = json_get_value(root, "result")
+    let error: Option<JsonRpcError> = match json_get_value(root, "error") {
+        .Some(error_value) => {
+            if !error_value.is_object() {
+                return Option.None
+            }
+            let code = json_field_i64(error_value, "code") ?? 0
+            let message = json_field_str(error_value, "message") ?? ""
+            Option.Some(JsonRpcError {
+                code,
+                message,
+                data: json_get_value(error_value, "data"),
+            })
+        },
+        .None => Option.None,
+    }
+    if result is .Some(_) && error is .Some(_) {
+        return Option.None
+    }
+    if result is .None && error is .None {
+        return Option.None
+    }
+    Option.Some(JsonRpcResponse {
+        id: json_field_u64(root, "id"),
+        result,
+        error,
+    })
+}

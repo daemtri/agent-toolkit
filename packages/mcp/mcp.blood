@@ -1,0 +1,351 @@
+namespace mcp
+
+pub struct McpError {
+    pub code: i64,
+    pub message: str,
+}
+
+pub fn McpError.new(move message: str) -> McpError {
+    McpError { code: -32000, message }
+}
+
+pub fn json_empty_object() -> std.json.Value {
+    let parsed = try std.json.Value.parse("{}")
+    match parsed {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+pub fn json_quote_text(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+/// Synchronous MCP JSON-RPC transport. The host app can back this with stdio
+/// or Streamable HTTP; tests use `InMemoryTransport`.
+pub service McpTransport {
+    fn send_request(message_json: str) -> str fails { McpError };
+    fn send_notification(message_json: str);
+}
+
+pub service McpTransportProbe {
+    fn requests() -> Vec<str>;
+    fn notifications() -> Vec<str>;
+}
+
+struct InMemoryTransportState {
+    responses: Vec<str>,
+    requests: Vec<str>,
+    notifications: Vec<str>,
+}
+
+priv fn in_memory_transport_state_new(move responses: Vec<str>) -> std.sync.Mutex<InMemoryTransportState> {
+    std.sync.Mutex.new(InMemoryTransportState {
+        responses,
+        requests: Vec.new(),
+        notifications: Vec.new(),
+    })
+}
+
+pub layer InMemoryTransport(move responses: Vec<str>): McpTransport, McpTransportProbe {
+    let state: std.sync.Mutex<InMemoryTransportState> = in_memory_transport_state_new(move responses)
+
+    fn send_request(message_json: str) -> str fails { McpError } {
+        let response = std.sync.Mutex.with<InMemoryTransportState, Option<str>>(state, |mut st: InMemoryTransportState| -> Option<str> {
+            st.requests.push(message_json.clone())
+            st.responses.try_remove(0)
+        })
+        match response {
+            .Some(text) => text,
+            .None => fail McpError.new("in-memory MCP transport has no scripted response"),
+        }
+    }
+
+    fn send_notification(message_json: str) {
+        std.sync.Mutex.with<InMemoryTransportState, ()>(state, |mut st: InMemoryTransportState| {
+            st.notifications.push(message_json.clone())
+        })
+    }
+
+    fn requests() -> Vec<str> {
+        std.sync.Mutex.with<InMemoryTransportState, Vec<str>>(state, |mut st: InMemoryTransportState| -> Vec<str> {
+            st.requests.clone()
+        })
+    }
+
+    fn notifications() -> Vec<str> {
+        std.sync.Mutex.with<InMemoryTransportState, Vec<str>>(state, |mut st: InMemoryTransportState| -> Vec<str> {
+            st.notifications.clone()
+        })
+    }
+}
+
+pub struct McpClient {
+    pub protocol_version: str,
+    pub server_name: str,
+    pub server_version: str,
+    next_id: u64,
+}
+
+pub fn McpClient.new() -> McpClient {
+    McpClient {
+        protocol_version: "2025-03-26",
+        server_name: "",
+        server_version: "",
+        next_id: 1,
+    }
+}
+
+pub struct McpServerInfo {
+    pub protocol_version: str,
+    pub server_name: str,
+    pub server_version: str,
+    pub capabilities_json: str,
+}
+
+pub struct McpTool {
+    pub name: str,
+    pub description: str,
+    pub input_schema_json: str,
+}
+
+pub fn McpTool.new(move name: str, move description: str, move input_schema_json: str) -> McpTool {
+    McpTool { name, description, input_schema_json }
+}
+
+pub struct McpContent {
+    pub kind: str,
+    pub text: str,
+    pub data: str,
+    pub mime_type: str,
+}
+
+pub struct McpToolResult {
+    pub content: Vec<McpContent>,
+    pub structured_content: Option<std.json.Value>,
+    pub is_error: bool,
+}
+
+priv fn rpc_exchange(
+    mut client: McpClient,
+    method: str,
+    move params: std.json.Value,
+) -> std.json.Value needs { McpTransport } fails { McpError } {
+    let id = client.next_id
+    client.next_id += 1
+    let request = JsonRpcRequest.new(id, method.clone(), move params)
+    let request_json = jsonrpc_request_to_json(request)
+    let response_text = McpTransport.send_request(request_json)?
+    let response = match jsonrpc_response_from_json(response_text) {
+        .Some(value) => value,
+        .None => fail McpError.new("invalid JSON-RPC response from MCP server"),
+    }
+    match response.id {
+        .Some(response_id) => {
+            if response_id != id {
+                fail McpError.new("JSON-RPC response id mismatch")
+            }
+        },
+        .None => fail McpError.new("JSON-RPC response is missing id"),
+    }
+    match response.error.clone() {
+        .Some(error) => fail McpError { code: error.code, message: error.message.clone() },
+        .None => (),
+    }
+    match response.result {
+        .Some(result) => result,
+        .None => fail McpError.new("JSON-RPC response is missing result"),
+    }
+}
+
+pub fn McpClient.initialize(mut client: McpClient) -> McpServerInfo needs { McpTransport } fails { McpError } {
+    let params_json = "{\"protocolVersion\":\""
+    params_json.push(client.protocol_version.clone())
+    params_json.push("\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blood-mcp\",\"version\":\"0.1.0\"}}")
+    let params = match json_parse_value(params_json) {
+        .Some(value) => value,
+        .None => fail McpError.new("failed to encode initialize params"),
+    }
+    let result = rpc_exchange(mut client, "initialize", params)?
+    let negotiated = json_field_str(result, "protocolVersion") ?? ""
+    if !negotiated.is_empty() {
+        client.protocol_version = negotiated.clone()
+    }
+    let capabilities_json = match json_get_value(result, "capabilities") {
+        .Some(capabilities) => std.json.Value.encode(capabilities),
+        .None => "{}",
+    }
+    let server_name = ""
+    let server_version = ""
+    match json_get_value(result, "serverInfo") {
+        .Some(server_info) => {
+            server_name = json_field_str(server_info, "name") ?? ""
+            server_version = json_field_str(server_info, "version") ?? ""
+        },
+        .None => (),
+    }
+    client.server_name = server_name.clone()
+    client.server_version = server_version.clone()
+
+    let notification = JsonRpcRequest.notification("notifications/initialized", json_empty_object())
+    McpTransport.send_notification(jsonrpc_request_to_json(notification))
+
+    McpServerInfo {
+        protocol_version: client.protocol_version.clone(),
+        server_name,
+        server_version,
+        capabilities_json,
+    }
+}
+
+pub fn McpClient.list_tools(mut client: McpClient) -> Vec<McpTool> needs { McpTransport } fails { McpError } {
+    let result = rpc_exchange(mut client, "tools/list", json_empty_object())?
+    let .Some(tools_value) = json_get_value(result, "tools") else {
+        fail McpError.new("tools/list result is missing tools")
+    }
+    if !tools_value.is_array() {
+        fail McpError.new("tools/list tools is not an array")
+    }
+    let tools: Vec<McpTool> = Vec.new()
+    let i = 0u64
+    let len = tools_value.len()
+    while i < len {
+        let item = match tools_value.at_view(i) {
+            .Some(value) => value.to_owned(),
+            .None => fail McpError.new("invalid tools/list entry"),
+        }
+        let name = json_field_str(item, "name") ?? ""
+        if name.is_empty() {
+            fail McpError.new("MCP tool is missing name")
+        }
+        let description = json_field_str(item, "description") ?? ""
+        let input_schema_json = match json_get_value(item, "inputSchema") {
+            .Some(schema) => std.json.Value.encode(schema),
+            .None => "{}",
+        }
+        tools.push(McpTool.new(name, description, input_schema_json))
+        i += 1
+    }
+    tools
+}
+
+pub fn McpClient.call_tool(
+    mut client: McpClient,
+    name: str,
+    arguments_json: str,
+) -> McpToolResult needs { McpTransport } fails { McpError } {
+    let args_text = if arguments_json.trim().is_empty() { "{}" } else { arguments_json }
+    let arguments = match json_parse_value(args_text) {
+        .Some(value) => value,
+        .None => fail McpError.new("invalid MCP tool arguments JSON"),
+    }
+    if !arguments.is_object() {
+        fail McpError.new("MCP tool arguments must be a JSON object")
+    }
+    let params_json = "{\"name\":"
+    params_json.push(json_quote_text(name))
+    params_json.push(",\"arguments\":")
+    params_json.push(std.json.Value.encode(arguments))
+    params_json.push("}")
+    let params = match json_parse_value(params_json) {
+        .Some(value) => value,
+        .None => fail McpError.new("failed to encode tools/call params"),
+    }
+    let result = rpc_exchange(mut client, "tools/call", params)?
+    let content: Vec<McpContent> = Vec.new()
+    match json_get_value(result, "content") {
+        .Some(content_value) => {
+            if content_value.is_array() {
+                let i = 0u64
+                let len = content_value.len()
+                while i < len {
+                    let item = match content_value.at_view(i) {
+                        .Some(value) => value.to_owned(),
+                        .None => fail McpError.new("invalid MCP tool result content"),
+                    }
+                    let kind = json_field_str(item, "type") ?? ""
+                    match kind.clone() {
+                        "image" => {
+                            let mime = json_field_str(item, "mimeType") ?? ""
+                            content.push(McpContent {
+                                kind,
+                                text: "",
+                                data: json_field_str(item, "data") ?? "",
+                                mime_type: mime,
+                            })
+                        },
+                        "resource" => {
+                            let text = ""
+                            let data = ""
+                            let mime = ""
+                            match json_get_value(item, "resource") {
+                                .Some(resource) => {
+                                    text = json_field_str(resource, "text") ?? ""
+                                    data = json_field_str(resource, "blob") ?? ""
+                                    mime = json_field_str(resource, "mimeType") ?? ""
+                                },
+                                .None => (),
+                            }
+                            content.push(McpContent { kind, text, data, mime_type: mime })
+                        },
+                        "text" => {
+                            content.push(McpContent {
+                                kind,
+                                text: json_field_str(item, "text") ?? "",
+                                data: "",
+                                mime_type: "",
+                            })
+                        },
+                        _ => {
+                            content.push(McpContent {
+                                kind,
+                                text: json_field_str(item, "text") ?? "",
+                                data: "",
+                                mime_type: "",
+                            })
+                        },
+                    }
+                    i += 1
+                }
+            }
+        },
+        .None => (),
+    }
+    McpToolResult {
+        content,
+        structured_content: json_get_value(result, "structuredContent"),
+        is_error: json_field_bool(result, "isError") ?? false,
+    }
+}
+
+/// Maps an MCP tool result into the `agent_core` tool result shape.
+pub fn to_agent_tool_result(result: McpToolResult) -> agent_core.ToolResult {
+    let content: Vec<agent_core.Content> = Vec.new()
+    for block in result.content {
+        let kind = block.kind.clone()
+        match kind {
+            "image" => content.push(agent_core.Content.Image {
+                data: block.data.clone(),
+                mime_type: block.mime_type.clone(),
+            }),
+            "resource" => {
+                if !block.text.is_empty() {
+                    content.push(agent_core.Content.Text { text: block.text.clone() })
+                } else if !block.data.is_empty() {
+                    content.push(agent_core.Content.Image {
+                        data: block.data.clone(),
+                        mime_type: block.mime_type.clone(),
+                    })
+                } else {
+                    content.push(agent_core.Content.Text { text: "" })
+                }
+            },
+            _ => content.push(agent_core.Content.Text { text: block.text.clone() }),
+        }
+    }
+    let out = agent_core.ToolResult.empty()
+    out.content = content
+    out.is_error = result.is_error
+    out.structured_content = result.structured_content.clone()
+    out
+}
