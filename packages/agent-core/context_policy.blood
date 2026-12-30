@@ -1,0 +1,22 @@
+namespace agent_core
+
+/// Pass-through transform plus filtering conversion to LLM messages.
+pub layer ContextPolicy.Default: ContextPolicy {
+    fn transform(move messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+        messages
+    }
+
+    fn to_llm(move messages: Vec<AgentMessage>) -> Vec<LlmMessage> {
+        let out: Vec<LlmMessage> = Vec.new()
+        for message in move messages {
+            match move message {
+                .System(m) => out.push(LlmMessage.System(m)),
+                .User(m) => out.push(LlmMessage.User(m)),
+                .Assistant(m) => out.push(LlmMessage.Assistant(m)),
+                .ToolResult(m) => out.push(LlmMessage.ToolResult(m)),
+                .Custom { .. } => (),
+            }
+        }
+        out
+    }
+}

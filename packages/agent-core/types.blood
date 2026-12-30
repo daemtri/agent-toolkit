@@ -1,0 +1,451 @@
+namespace agent_core
+
+/// Typed failure shared by effects, tools, hooks, and the agent runtime.
+pub struct AgentError {
+    pub message: str,
+}
+
+pub fn AgentError.new(move message: str) -> AgentError {
+    AgentError { message }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueMode {
+    OneAtATime,
+    All,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExecutionMode {
+    Sequential,
+    Parallel,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayPolicy {
+    Never,
+    Safe,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    Pending,
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+}
+
+@derive(Copy, Show)
+pub struct Cost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+}
+
+pub fn Cost.zero() -> Cost {
+    Cost { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0, total: 0.0 }
+}
+
+@derive(Copy, Show)
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub cost: Cost,
+}
+
+pub fn Usage.zero() -> Usage {
+    Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 0,
+        cost: Cost.zero(),
+    }
+}
+
+@derive(Show)
+pub struct ModelSpec {
+    pub id: str,
+    pub name: str,
+    pub provider: str,
+    pub api: str,
+    pub context_window: u64,
+    pub max_tokens: u64,
+}
+
+pub fn ModelSpec.new(move id: str, move provider: str) -> ModelSpec {
+    ModelSpec {
+        id: id.clone(),
+        name: id,
+        provider,
+        api: "unknown",
+        context_window: 0,
+        max_tokens: 0,
+    }
+}
+
+@derive(Show)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments_json: str,
+}
+
+@derive(Show)
+pub enum Content {
+    Text { text: str },
+    Thinking { text: str, signature: Option<str> },
+    ToolCall { call: ToolCall },
+    Image { data: str, mime_type: str },
+}
+
+pub fn Content.text(move text: str) -> Content {
+    Content.Text { text }
+}
+
+@derive(Show)
+pub struct ToolResult {
+    pub content: Vec<Content>,
+    pub details: std.json.Value,
+    pub structured_content: Option<std.json.Value>,
+    pub usage: Option<Usage>,
+    pub is_error: bool,
+    pub terminate: bool,
+}
+
+pub fn ToolResult.empty() -> ToolResult {
+    ToolResult {
+        content: Vec.new(),
+        details: .Null,
+        structured_content: .None,
+        usage: .None,
+        is_error: false,
+        terminate: false,
+    }
+}
+
+pub fn ToolResult.text(move text: str) -> ToolResult {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    ToolResult {
+        content,
+        details: .Null,
+        structured_content: .None,
+        usage: .None,
+        is_error: false,
+        terminate: false,
+    }
+}
+
+pub fn ToolResult.error(move message: str) -> ToolResult {
+    let result = ToolResult.text(message)
+    result.is_error = true
+    result
+}
+
+@derive(Show)
+pub struct SystemMessage {
+    pub content: str,
+    pub timestamp_ms: u64,
+}
+
+@derive(Show)
+pub struct UserMessage {
+    pub content: Vec<Content>,
+    pub timestamp_ms: u64,
+}
+
+@derive(Show)
+pub struct AssistantMessage {
+    pub content: Vec<Content>,
+    pub stop_reason: StopReason,
+    pub error_message: Option<str>,
+    pub usage: Usage,
+    pub model: str,
+    pub provider: str,
+    pub timestamp_ms: u64,
+}
+
+pub fn AssistantMessage.empty(move model: ModelSpec, stop_reason: StopReason) -> AssistantMessage {
+    AssistantMessage {
+        content: Vec.new(),
+        stop_reason,
+        error_message: .None,
+        usage: Usage.zero(),
+        model: model.id,
+        provider: model.provider,
+        timestamp_ms: 0,
+    }
+}
+
+@derive(Show)
+pub struct ToolResultMessage {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub content: Vec<Content>,
+    pub is_error: bool,
+    pub timestamp_ms: u64,
+    pub duration_ms: Option<u64>,
+}
+
+@derive(Show)
+pub enum AgentMessage {
+    System(SystemMessage),
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    ToolResult(ToolResultMessage),
+    Custom { kind: str, content: Vec<Content>, timestamp_ms: u64 },
+}
+
+@derive(Show)
+pub enum LlmMessage {
+    System(SystemMessage),
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    ToolResult(ToolResultMessage),
+}
+
+pub fn AgentMessage.timestamp_ms(message: AgentMessage) -> u64 {
+    match message {
+        .System(m) => m.timestamp_ms,
+        .User(m) => m.timestamp_ms,
+        .Assistant(m) => m.timestamp_ms,
+        .ToolResult(m) => m.timestamp_ms,
+        .Custom { timestamp_ms, .. } => timestamp_ms,
+    }
+}
+
+pub fn AgentMessage.is_llm(message: AgentMessage) -> bool {
+    match message {
+        .Custom { .. } => false,
+        _ => true,
+    }
+}
+
+@derive(Show)
+pub struct ToolSpec {
+    pub name: str,
+    pub label: str,
+    pub description: str,
+    pub parameters_json: str,
+    pub execution_mode: Option<ExecutionMode>,
+    pub replay: ReplayPolicy,
+}
+
+pub fn ToolSpec.new(move name: str, move label: str, move description: str) -> ToolSpec {
+    ToolSpec {
+        name,
+        label,
+        description,
+        parameters_json: "{\"type\":\"object\"}",
+        execution_mode: .None,
+        replay: ReplayPolicy.Never,
+    }
+}
+
+pub struct PreparedToolCall {
+    pub call: ToolCall,
+    pub args: std.json.Value,
+    pub label: str,
+}
+
+pub struct ToolOutcome {
+    pub tool_call: ToolCall,
+    pub result: ToolResult,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+}
+
+pub struct ModelRequest {
+    pub model: ModelSpec,
+    pub messages: Vec<LlmMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub thinking_level: ThinkingLevel,
+    pub session_id: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModelTurn {
+    pub id: u64,
+}
+
+@derive(Show)
+pub enum AssistantDelta {
+    Text { index: u64, delta: str },
+    Thinking { index: u64, delta: str },
+    ToolCallStart { index: u64, id: str, name: str },
+    ToolCallDelta { index: u64, delta: str },
+    ToolCallEnd { index: u64, tool_call: ToolCall },
+}
+
+@derive(Show)
+pub enum ModelChunk {
+    Delta { delta: AssistantDelta },
+    Final { message: AssistantMessage },
+}
+
+pub enum AgentEvent {
+    AgentStart,
+    AgentEnd { messages: Vec<AgentMessage> },
+    TurnStart,
+    TurnEnd { message: AssistantMessage, tool_results: Vec<ToolResultMessage> },
+    MessageStart { message: AgentMessage },
+    MessageUpdate { message: AgentMessage, delta: AssistantDelta },
+    MessageEnd { message: AgentMessage },
+    ToolExecutionStart { tool_call_id: str, tool_name: str, arguments_json: str },
+    ToolExecutionUpdate { tool_call_id: str, tool_name: str, partial_result: ToolResult },
+    ToolExecutionEnd {
+        tool_call_id: str,
+        tool_name: str,
+        result: ToolResult,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    },
+}
+
+pub struct AgentContext {
+    pub messages: Vec<AgentMessage>,
+}
+
+pub fn AgentContext.new(move messages: Vec<AgentMessage>) -> AgentContext {
+    AgentContext { messages }
+}
+
+pub struct AgentLoopConfig {
+    pub model: ModelSpec,
+    pub thinking_level: ThinkingLevel,
+    pub session_id: Option<str>,
+    pub tool_execution: ExecutionMode,
+}
+
+pub fn AgentLoopConfig.new(move model: ModelSpec) -> AgentLoopConfig {
+    AgentLoopConfig {
+        model,
+        thinking_level: .Off,
+        session_id: .None,
+        tool_execution: .Parallel,
+    }
+}
+
+pub struct TurnUpdate {
+    pub context: Option<AgentContext>,
+    pub messages: Vec<AgentMessage>,
+    pub model: Option<ModelSpec>,
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+pub fn TurnUpdate.empty() -> TurnUpdate {
+    TurnUpdate {
+        context: .None,
+        messages: Vec.new(),
+        model: .None,
+        thinking_level: .None,
+    }
+}
+
+pub struct PrepareRequestContext {
+    pub context: AgentContext,
+    pub model: ModelSpec,
+    pub thinking_level: ThinkingLevel,
+}
+
+pub struct BeforeToolCallContext {
+    pub assistant_message: AssistantMessage,
+    pub tool_call: ToolCall,
+    pub args: std.json.Value,
+    pub context: AgentContext,
+}
+
+@derive(Show)
+pub struct BeforeToolCallDecision {
+    pub block: bool,
+    pub reason: Option<str>,
+    pub terminate: bool,
+}
+
+pub fn BeforeToolCallDecision.allow() -> BeforeToolCallDecision {
+    BeforeToolCallDecision { block: false, reason: .None, terminate: false }
+}
+
+pub fn BeforeToolCallDecision.block(move reason: str, terminate: bool) -> BeforeToolCallDecision {
+    BeforeToolCallDecision { block: true, reason: .Some(reason), terminate }
+}
+
+pub struct AfterToolCallContext {
+    pub assistant_message: AssistantMessage,
+    pub tool_call: ToolCall,
+    pub args: std.json.Value,
+    pub result: ToolResult,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+    pub context: AgentContext,
+}
+
+pub struct AfterToolCallOverride {
+    pub result: Option<ToolResult>,
+    pub is_error: Option<bool>,
+}
+
+pub fn AfterToolCallOverride.result_only(move result: ToolResult) -> AfterToolCallOverride {
+    AfterToolCallOverride { result: .Some(result), is_error: .None }
+}
+
+pub struct TurnContext {
+    pub message: AssistantMessage,
+    pub tool_results: Vec<ToolResultMessage>,
+    pub context: AgentContext,
+    pub new_messages: Vec<AgentMessage>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnDecision {
+    Continue,
+    End,
+}
+
+pub struct AgentConfig {
+    pub model: ModelSpec,
+    pub thinking_level: ThinkingLevel,
+    pub system_prompt: Option<str>,
+    pub messages: Vec<AgentMessage>,
+    pub tool_execution: ExecutionMode,
+    pub session_id: Option<str>,
+}
+
+pub fn AgentConfig.new(move model: ModelSpec) -> AgentConfig {
+    AgentConfig {
+        model,
+        thinking_level: .Off,
+        system_prompt: .None,
+        messages: Vec.new(),
+        tool_execution: .Parallel,
+        session_id: .None,
+    }
+}
+
+pub struct AgentState {
+    pub model: ModelSpec,
+    pub thinking_level: ThinkingLevel,
+    pub messages: Vec<AgentMessage>,
+    pub is_streaming: bool,
+    pub error_message: Option<str>,
+}

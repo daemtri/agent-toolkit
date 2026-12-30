@@ -1,0 +1,208 @@
+namespace agent_core
+
+priv struct QueueStore {
+    steering: Vec<AgentMessage>,
+    follow_up: Vec<AgentMessage>,
+    steering_mode: QueueMode,
+    follow_up_mode: QueueMode,
+}
+
+priv fn queue_store_new() -> QueueStore {
+    QueueStore {
+        steering: Vec.new(),
+        follow_up: Vec.new(),
+        steering_mode: .OneAtATime,
+        follow_up_mode: .OneAtATime,
+    }
+}
+
+priv fn take_queue(mut queue: Vec<AgentMessage>, mode: QueueMode) -> Vec<AgentMessage> {
+    let out: Vec<AgentMessage> = Vec.new()
+    if mode == .All {
+        let all = queue.clone()
+        queue.clear()
+        return all
+    }
+    let .Some(first) = queue.try_remove(0) else { return out }
+    out.push(move first)
+    out
+}
+
+priv fn peek_queue(queue: Vec<AgentMessage>, mode: QueueMode) -> Vec<AgentMessage> {
+    let out: Vec<AgentMessage> = Vec.new()
+    if mode == .All {
+        return queue.clone()
+    }
+    let .Some(first) = queue.get_cloned(0) else { return out }
+    out.push(move first)
+    out
+}
+
+/// In-memory steering/follow-up queues with configurable drain modes.
+pub layer AgentQueues.Memory: AgentQueues {
+    let state: std.sync.Mutex<QueueStore> = std.sync.Mutex.new(queue_store_new())
+
+    fn take_steering() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<QueueStore, Vec<AgentMessage>>(state, |mut st: QueueStore| -> Vec<AgentMessage> {
+            let mode = st.steering_mode
+            take_queue(mut st.steering, mode)
+        })
+    }
+
+    fn take_follow_up() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<QueueStore, Vec<AgentMessage>>(state, |mut st: QueueStore| -> Vec<AgentMessage> {
+            let mode = st.follow_up_mode
+            take_queue(mut st.follow_up, mode)
+        })
+    }
+
+    fn enqueue_steering(move message: AgentMessage) {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| {
+            st.steering.push(move message)
+        })
+    }
+
+    fn enqueue_follow_up(move message: AgentMessage) {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| {
+            st.follow_up.push(move message)
+        })
+    }
+
+    fn peek_steering() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<QueueStore, Vec<AgentMessage>>(state, |mut st: QueueStore| -> Vec<AgentMessage> {
+            let mode = st.steering_mode
+            peek_queue(st.steering, mode)
+        })
+    }
+
+    fn peek_follow_up() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<QueueStore, Vec<AgentMessage>>(state, |mut st: QueueStore| -> Vec<AgentMessage> {
+            let mode = st.follow_up_mode
+            peek_queue(st.follow_up, mode)
+        })
+    }
+
+    fn clear_steering() {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| { st.steering.clear() })
+    }
+
+    fn clear_follow_up() {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| { st.follow_up.clear() })
+    }
+
+    fn has_any() -> bool {
+        std.sync.Mutex.with<QueueStore, bool>(state, |mut st: QueueStore| -> bool {
+            !st.steering.is_empty() || !st.follow_up.is_empty()
+        })
+    }
+
+    fn set_steering_mode(mode: QueueMode) {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| { st.steering_mode = mode })
+    }
+
+    fn set_follow_up_mode(mode: QueueMode) {
+        std.sync.Mutex.with<QueueStore, ()>(state, |mut st: QueueStore| { st.follow_up_mode = mode })
+    }
+
+    fn steering_mode() -> QueueMode {
+        std.sync.Mutex.with<QueueStore, QueueMode>(state, |mut st: QueueStore| -> QueueMode { st.steering_mode })
+    }
+
+    fn follow_up_mode() -> QueueMode {
+        std.sync.Mutex.with<QueueStore, QueueMode>(state, |mut st: QueueStore| -> QueueMode { st.follow_up_mode })
+    }
+}
+
+priv struct ScriptedQueueStore {
+    steering_batches: Vec<Vec<AgentMessage>>,
+    follow_up_batches: Vec<Vec<AgentMessage>>,
+    steering_mode: QueueMode,
+    follow_up_mode: QueueMode,
+}
+
+priv fn scripted_queue_store_new(
+    move steering_batches: Vec<Vec<AgentMessage>>,
+    move follow_up_batches: Vec<Vec<AgentMessage>>,
+) -> std.sync.Mutex<ScriptedQueueStore> {
+    std.sync.Mutex.new(ScriptedQueueStore {
+        steering_batches,
+        follow_up_batches,
+        steering_mode: .OneAtATime,
+        follow_up_mode: .OneAtATime,
+    })
+}
+
+/// Queue layer whose `take_*` calls return pre-scripted batches in order.
+/// Useful for testing steering injection at specific loop poll points.
+pub layer AgentQueues.Scripted(
+    move steering_batches: Vec<Vec<AgentMessage>>,
+    move follow_up_batches: Vec<Vec<AgentMessage>>,
+): AgentQueues {
+    let state: std.sync.Mutex<ScriptedQueueStore> = scripted_queue_store_new(
+        move steering_batches,
+        move follow_up_batches,
+    )
+
+    fn take_steering() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<ScriptedQueueStore, Vec<AgentMessage>>(state, |mut st: ScriptedQueueStore| -> Vec<AgentMessage> {
+            let .Some(batch) = st.steering_batches.try_remove(0) else {
+                return Vec.new()
+            }
+            batch
+        })
+    }
+
+    fn take_follow_up() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<ScriptedQueueStore, Vec<AgentMessage>>(state, |mut st: ScriptedQueueStore| -> Vec<AgentMessage> {
+            let .Some(batch) = st.follow_up_batches.try_remove(0) else {
+                return Vec.new()
+            }
+            batch
+        })
+    }
+
+    fn enqueue_steering(move _message: AgentMessage) {}
+    fn enqueue_follow_up(move _message: AgentMessage) {}
+
+    fn peek_steering() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<ScriptedQueueStore, Vec<AgentMessage>>(state, |mut st: ScriptedQueueStore| -> Vec<AgentMessage> {
+            st.steering_batches.get_cloned(0) ?? Vec.new()
+        })
+    }
+
+    fn peek_follow_up() -> Vec<AgentMessage> {
+        std.sync.Mutex.with<ScriptedQueueStore, Vec<AgentMessage>>(state, |mut st: ScriptedQueueStore| -> Vec<AgentMessage> {
+            st.follow_up_batches.get_cloned(0) ?? Vec.new()
+        })
+    }
+
+    fn clear_steering() {
+        std.sync.Mutex.with<ScriptedQueueStore, ()>(state, |mut st: ScriptedQueueStore| { st.steering_batches.clear() })
+    }
+
+    fn clear_follow_up() {
+        std.sync.Mutex.with<ScriptedQueueStore, ()>(state, |mut st: ScriptedQueueStore| { st.follow_up_batches.clear() })
+    }
+
+    fn has_any() -> bool {
+        std.sync.Mutex.with<ScriptedQueueStore, bool>(state, |mut st: ScriptedQueueStore| -> bool {
+            !st.steering_batches.is_empty() || !st.follow_up_batches.is_empty()
+        })
+    }
+
+    fn set_steering_mode(mode: QueueMode) {
+        std.sync.Mutex.with<ScriptedQueueStore, ()>(state, |mut st: ScriptedQueueStore| { st.steering_mode = mode })
+    }
+
+    fn set_follow_up_mode(mode: QueueMode) {
+        std.sync.Mutex.with<ScriptedQueueStore, ()>(state, |mut st: ScriptedQueueStore| { st.follow_up_mode = mode })
+    }
+
+    fn steering_mode() -> QueueMode {
+        std.sync.Mutex.with<ScriptedQueueStore, QueueMode>(state, |mut st: ScriptedQueueStore| -> QueueMode { st.steering_mode })
+    }
+
+    fn follow_up_mode() -> QueueMode {
+        std.sync.Mutex.with<ScriptedQueueStore, QueueMode>(state, |mut st: ScriptedQueueStore| -> QueueMode { st.follow_up_mode })
+    }
+}

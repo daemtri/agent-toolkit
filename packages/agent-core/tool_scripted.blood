@@ -1,0 +1,114 @@
+namespace agent_core
+
+/// Scripted outcome for one tool call id. `fail_message` simulates a tool
+/// throwing/failing; the core converts it into an error tool result.
+pub struct ToolScript {
+    pub call_id: str,
+    pub result: ToolResult,
+    pub fail_message: Option<str>,
+}
+
+pub fn ToolScript.ok(move call_id: str, move result: ToolResult) -> ToolScript {
+    ToolScript { call_id, result, fail_message: .None }
+}
+
+pub fn ToolScript.fail(move call_id: str, move message: str) -> ToolScript {
+    ToolScript {
+        call_id,
+        result: ToolResult.error(""),
+        fail_message: .Some(message),
+    }
+}
+
+pub service ToolProbe {
+    fn calls() -> Vec<ToolCall>;
+}
+
+priv struct ScriptedToolsState {
+    specs: Vec<ToolSpec>,
+    scripts: Map<str, ToolScript>,
+    calls: Vec<ToolCall>,
+}
+
+priv fn scripted_tools_state_new(
+    move specs: Vec<ToolSpec>,
+    move scripts: Vec<ToolScript>,
+) -> std.sync.Mutex<ScriptedToolsState> {
+    let table: Map<str, ToolScript> = Map.new()
+    for script in move scripts {
+        let key = script.call_id.clone()
+        table.insert(move key, move script)
+    }
+    std.sync.Mutex.new(ScriptedToolsState {
+        specs,
+        scripts: table,
+        calls: Vec.new(),
+    })
+}
+
+priv fn parse_tool_arguments(json: str) -> std.json.Value fails { AgentError } {
+    let trimmed = json.trim()
+    let source = if trimmed.is_empty() { "{}" } else { trimmed }
+    let bytes = std.bytes.of_str(source)
+    try {
+        let value = std.json.decode_value_bytes(bytes, 64)?
+        value
+    } catch {
+        std.json.Bad { .. } => fail AgentError.new("invalid tool arguments JSON"),
+    }
+}
+
+priv fn find_tool_spec(specs: Vec<ToolSpec>, name: str) -> Option<ToolSpec> {
+    for spec in specs {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    Option.None
+}
+
+/// Deterministic tool layer: validates against a fixed tool list and returns
+/// scripted outcomes keyed by `call.id`. Records executed calls for `ToolProbe`.
+pub layer ToolRuntime.Scripted(
+    move specs: Vec<ToolSpec>,
+    move scripts: Vec<ToolScript>,
+): ToolRuntime, ToolProbe {
+    let state: std.sync.Mutex<ScriptedToolsState> = scripted_tools_state_new(move specs, move scripts)
+
+    fn specs() -> Vec<ToolSpec> {
+        std.sync.Mutex.with<ScriptedToolsState, Vec<ToolSpec>>(state, |mut st: ScriptedToolsState| -> Vec<ToolSpec> {
+            st.specs.clone()
+        })
+    }
+
+    fn prepare(call: ToolCall) -> PreparedToolCall fails { AgentError } {
+        let specs = std.sync.Mutex.with<ScriptedToolsState, Vec<ToolSpec>>(state, |mut st: ScriptedToolsState| -> Vec<ToolSpec> {
+            st.specs.clone()
+        })
+        let .Some(spec) = find_tool_spec(specs, call.name) else {
+            fail AgentError.new("Tool ${call.name} not found")
+        }
+        let args = parse_tool_arguments(call.arguments_json)?
+        PreparedToolCall { call: call.clone(), args, label: spec.label.clone() }
+    }
+
+    fn execute(call: ToolCall, _args: std.json.Value) -> ToolResult fails { AgentError } {
+        let script = std.sync.Mutex.with<ScriptedToolsState, Option<ToolScript>>(state, |mut st: ScriptedToolsState| -> Option<ToolScript> {
+            st.calls.push(call.clone())
+            st.scripts.lookup(call.id)
+        })
+        let .Some(entry) = script else {
+            fail AgentError.new("no scripted outcome for call ${call.id}")
+        }
+        if entry.fail_message is .Some(message) {
+            fail AgentError.new(message.clone())
+        }
+        entry.result.clone()
+    }
+
+    fn calls() -> Vec<ToolCall> {
+        std.sync.Mutex.with<ScriptedToolsState, Vec<ToolCall>>(state, |mut st: ScriptedToolsState| -> Vec<ToolCall> {
+            st.calls.clone()
+        })
+    }
+}

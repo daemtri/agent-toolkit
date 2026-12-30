@@ -1,0 +1,108 @@
+namespace agent_core
+
+/// Effectful model boundary. A layer turns a `ModelRequest` into a pull stream
+/// of assistant deltas followed by a final assistant message.
+pub shareable service Model {
+    fn open(req: ModelRequest) -> ModelTurn fails { AgentError };
+    fn next(turn: ModelTurn) -> Option<ModelChunk> fails { AgentError };
+    fn close(turn: ModelTurn);
+}
+
+/// Effectful tool boundary. `prepare` normalizes and validates arguments;
+/// `execute` runs one already-prepared call. Execution layers may emit
+/// `tool_execution_update` events through `AgentEvents`.
+pub shareable service ToolRuntime {
+    fn specs() -> Vec<ToolSpec>;
+    fn prepare(call: ToolCall) -> PreparedToolCall fails { AgentError };
+    fn execute(call: ToolCall, args: std.json.Value) -> ToolResult fails { AgentError };
+}
+
+/// Lifecycle event sink. Subscribers and collectors are layers of this service.
+pub shareable service AgentEvents {
+    fn emit(event: AgentEvent) fails { AgentError };
+}
+
+/// Inspection companion for `AgentEvents.Record`.
+pub service EventLog {
+    fn events() -> Vec<AgentEvent>;
+    fn len() -> u64;
+    fn clear();
+}
+
+/// Context shaping: prune/inject before conversion, then map agent messages to
+/// standard LLM messages. Policies are pure and infallible by contract.
+pub service ContextPolicy {
+    fn transform(move messages: Vec<AgentMessage>) -> Vec<AgentMessage>;
+    fn to_llm(move messages: Vec<AgentMessage>) -> Vec<LlmMessage>;
+}
+
+/// Policy hooks around tool calls and turns. Methods return `None` to preserve
+/// default behavior; failures in tool hooks become error tool results.
+pub shareable service AgentHooks {
+    fn before_tool_call(ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> fails { AgentError };
+    fn after_tool_call(ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> fails { AgentError };
+    fn missing_tool_error(call: ToolCall) -> Option<str>;
+    fn finish_turn(turn: TurnContext) -> Option<TurnDecision> fails { AgentError };
+    fn prepare_request(req: PrepareRequestContext) -> Option<TurnUpdate> fails { AgentError };
+    fn prepare_next_turn(turn: TurnContext) -> Option<TurnUpdate> fails { AgentError };
+}
+
+/// Steering and follow-up queues as an effect. `Agent` forwards its queue API
+/// here, so tests and applications can replace queue behavior per scope.
+pub service AgentQueues {
+    fn take_steering() -> Vec<AgentMessage>;
+    fn take_follow_up() -> Vec<AgentMessage>;
+    fn enqueue_steering(move message: AgentMessage);
+    fn enqueue_follow_up(move message: AgentMessage);
+    fn peek_steering() -> Vec<AgentMessage>;
+    fn peek_follow_up() -> Vec<AgentMessage>;
+    fn clear_steering();
+    fn clear_follow_up();
+    fn has_any() -> bool;
+    fn set_steering_mode(mode: QueueMode);
+    fn set_follow_up_mode(mode: QueueMode);
+    fn steering_mode() -> QueueMode;
+    fn follow_up_mode() -> QueueMode;
+}
+
+/// Cooperative cancellation checked at model chunk, tool, and turn boundaries.
+pub service AgentCancel {
+    fn is_cancelled() -> bool;
+    fn cancel();
+    fn reset();
+}
+
+pub layer AgentEvents.Null: AgentEvents {
+    fn emit(_event: AgentEvent) {}
+}
+
+pub layer AgentHooks.Default: AgentHooks {
+    fn before_tool_call(_ctx: BeforeToolCallContext) -> Option<BeforeToolCallDecision> { .None }
+    fn after_tool_call(_ctx: AfterToolCallContext) -> Option<AfterToolCallOverride> { .None }
+    fn missing_tool_error(_call: ToolCall) -> Option<str> { .None }
+    fn finish_turn(_turn: TurnContext) -> Option<TurnDecision> { .None }
+    fn prepare_request(_req: PrepareRequestContext) -> Option<TurnUpdate> { .None }
+    fn prepare_next_turn(_turn: TurnContext) -> Option<TurnUpdate> { .None }
+}
+
+pub layer AgentCancel.Default: AgentCancel {
+    fn is_cancelled() -> bool { false }
+    fn cancel() {}
+    fn reset() {}
+}
+
+pub layer AgentCancel.Memory: AgentCancel {
+    let state: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn is_cancelled() -> bool {
+        std.sync.Mutex.with<bool, bool>(state, |mut cancelled: bool| -> bool { cancelled })
+    }
+
+    fn cancel() {
+        std.sync.Mutex.with<bool, ()>(state, |mut cancelled: bool| { cancelled = true })
+    }
+
+    fn reset() {
+        std.sync.Mutex.with<bool, ()>(state, |mut cancelled: bool| { cancelled = false })
+    }
+}

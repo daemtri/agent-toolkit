@@ -1,0 +1,27 @@
+namespace agent_core
+
+/// In-memory event collector for tests and simple embedders.
+/// Provide it and inspect events via `EventLog` inside the same scope.
+pub layer AgentEvents.Record: AgentEvents, EventLog {
+    let state: std.sync.Mutex<Vec<AgentEvent>> = std.sync.Mutex.new(Vec.new())
+
+    fn emit(event: AgentEvent) fails { AgentError } {
+        std.sync.Mutex.with<Vec<AgentEvent>, ()>(state, |mut events: Vec<AgentEvent>| {
+            events.push(event.clone())
+        })
+    }
+
+    fn events() -> Vec<AgentEvent> {
+        std.sync.Mutex.with<Vec<AgentEvent>, Vec<AgentEvent>>(state, |mut events: Vec<AgentEvent>| -> Vec<AgentEvent> {
+            events.clone()
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Mutex.with<Vec<AgentEvent>, u64>(state, |mut events: Vec<AgentEvent>| -> u64 { events.len() })
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<AgentEvent>, ()>(state, |mut events: Vec<AgentEvent>| { events.clear() })
+    }
+}

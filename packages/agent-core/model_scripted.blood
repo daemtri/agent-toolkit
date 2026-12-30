@@ -1,0 +1,135 @@
+namespace agent_core
+
+/// One scripted model turn: optional streamed deltas followed by the final
+/// assistant message returned to the loop.
+pub struct ModelScript {
+    pub deltas: Vec<AssistantDelta>,
+    pub message: AssistantMessage,
+}
+
+pub fn ModelScript.text(text: str, model: ModelSpec) -> ModelScript {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: text.clone() })
+    let message = AssistantMessage {
+        content,
+        stop_reason: .Stop,
+        error_message: .None,
+        usage: Usage.zero(),
+        model: model.id.clone(),
+        provider: model.provider.clone(),
+        timestamp_ms: 0,
+    }
+    ModelScript { deltas: Vec.new(), message }
+}
+
+pub fn ModelScript.tool_calls(move calls: Vec<ToolCall>, model: ModelSpec) -> ModelScript {
+    let content: Vec<Content> = Vec.new()
+    for call in move calls {
+        content.push(Content.ToolCall { call })
+    }
+    let message = AssistantMessage {
+        content,
+        stop_reason: .ToolUse,
+        error_message: .None,
+        usage: Usage.zero(),
+        model: model.id.clone(),
+        provider: model.provider.clone(),
+        timestamp_ms: 0,
+    }
+    ModelScript { deltas: Vec.new(), message }
+}
+
+pub service ModelProbe {
+    fn requests() -> Vec<ModelRequest>;
+    fn open_count() -> u64;
+}
+
+priv struct ScriptedTurn {
+    deltas: Vec<AssistantDelta>,
+    delta_index: u64,
+    message: AssistantMessage,
+    final_sent: bool,
+}
+
+priv struct ScriptedModelState {
+    scripts: Vec<ModelScript>,
+    active: Map<u64, ScriptedTurn>,
+    requests: Vec<ModelRequest>,
+    next_id: u64,
+    open_count: u64,
+}
+
+priv fn scripted_model_state_new(move scripts: Vec<ModelScript>) -> std.sync.Mutex<ScriptedModelState> {
+    std.sync.Mutex.new(ScriptedModelState {
+        scripts,
+        active: Map.new(),
+        requests: Vec.new(),
+        next_id: 0,
+        open_count: 0,
+    })
+}
+
+/// Deterministic model layer that replays a list of scripts in `open` order.
+/// `open` records every request for assertion through `ModelProbe`.
+pub layer Model.Scripted(move scripts: Vec<ModelScript>): Model, ModelProbe {
+    let state: std.sync.Mutex<ScriptedModelState> = scripted_model_state_new(move scripts)
+
+    fn open(req: ModelRequest) -> ModelTurn fails { AgentError } {
+        let turn = std.sync.Mutex.with<ScriptedModelState, Option<ModelTurn>>(state, |mut st: ScriptedModelState| -> Option<ModelTurn> {
+            st.requests.push(req.clone())
+            st.open_count += 1
+            let .Some(script) = st.scripts.try_remove(0) else { return .None }
+            let id = st.next_id
+            st.next_id += 1
+            let active = ScriptedTurn {
+                deltas: script.deltas,
+                delta_index: 0,
+                message: script.message,
+                final_sent: false,
+            }
+            st.active.insert(id, move active)
+            Option.Some(ModelTurn { id })
+        })
+        let .Some(turn) = turn else {
+            fail AgentError.new("scripted model has no remaining scripted turns")
+        }
+        turn
+    }
+
+    fn next(turn: ModelTurn) -> Option<ModelChunk> fails { AgentError } {
+        std.sync.Mutex.with<ScriptedModelState, Option<ModelChunk>>(state, |mut st: ScriptedModelState| -> Option<ModelChunk> {
+            let .Some(active) = st.active.lookup(turn.id) else { return .None }
+            if active.delta_index < active.deltas.len() {
+                let delta = active.deltas.get_cloned(active.delta_index) ?? AssistantDelta.Text { index: 0, delta: "" }
+                active.delta_index += 1
+                st.active.insert(turn.id, move active)
+                return Option.Some(ModelChunk.Delta { delta })
+            }
+            if active.final_sent {
+                return Option.None
+            }
+            active.final_sent = true
+            let message = active.message.clone()
+            st.active.insert(turn.id, move active)
+            Option.Some(ModelChunk.Final { message })
+        })
+    }
+
+    fn close(turn: ModelTurn) {
+        std.sync.Mutex.with<ScriptedModelState, ()>(state, |mut st: ScriptedModelState| {
+            let _ = st.active.remove(turn.id)
+        })
+    }
+
+    fn requests() -> Vec<ModelRequest> {
+        std.sync.Mutex.with<ScriptedModelState, Vec<ModelRequest>>(state, |mut st: ScriptedModelState| -> Vec<ModelRequest> {
+            st.requests.clone()
+        })
+    }
+
+    fn open_count() -> u64 {
+        std.sync.Mutex.with<ScriptedModelState, u64>(state, |mut st: ScriptedModelState| -> u64 {
+            st.open_count
+        })
+    }
+}

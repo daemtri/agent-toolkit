@@ -1,0 +1,4 @@
+namespace agent_core
+
+/// Version of the agent_core package.
+pub const VERSION: str = "0.1.0"

@@ -1,0 +1,211 @@
+namespace agent_core
+
+priv fn t_user(text: str) -> AgentMessage {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: text.clone() })
+    AgentMessage.User(UserMessage { content, timestamp_ms: 1 })
+}
+
+priv fn t_custom(text: str) -> AgentMessage {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: text.clone() })
+    AgentMessage.Custom { kind: "notice", content, timestamp_ms: 2 }
+}
+
+priv fn t_model() -> ModelSpec {
+    ModelSpec {
+        id: "test-model",
+        name: "Test Model",
+        provider: "test",
+        api: "mock",
+        context_window: 4096,
+        max_tokens: 512,
+    }
+}
+
+priv fn t_request(move model: ModelSpec, move text: str) -> ModelRequest {
+    let messages: Vec<LlmMessage> = Vec.new()
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text })
+    messages.push(LlmMessage.User(UserMessage { content, timestamp_ms: 1 }))
+    ModelRequest {
+        model,
+        messages,
+        tools: Vec.new(),
+        thinking_level: .Off,
+        session_id: .None,
+    }
+}
+
+priv fn t_tool_call(move id: str, move name: str, move args: str) -> ToolCall {
+    ToolCall { id, name, arguments_json: args }
+}
+
+priv fn t_is_delta(chunk: ModelChunk) -> bool {
+    match chunk {
+        .Delta { .. } => true,
+        .Final { .. } => false,
+    }
+}
+
+test "default context policy filters custom messages" {
+    provide { ContextPolicy.Default } {
+        let messages: Vec<AgentMessage> = Vec.new()
+        messages.push(t_user("hello"))
+        messages.push(t_custom("note"))
+        let transformed = ContextPolicy.transform(move messages)
+        assert transformed.len() == 2
+        let llm = ContextPolicy.to_llm(move transformed)
+        assert llm.len() == 1
+    }
+}
+
+test "record events and clear" {
+    provide { AgentEvents.Record } {
+        AgentEvents.emit(AgentEvent.AgentStart)?
+        AgentEvents.emit(AgentEvent.TurnStart)?
+        assert EventLog.len() == 2
+        assert EventLog.events().len() == 2
+        EventLog.clear()
+        assert EventLog.len() == 0
+    }
+}
+
+test "default hooks and cancel are no-ops" {
+    provide { AgentHooks.Default, AgentCancel.Default } {
+        let call = t_tool_call("c1", "echo", "{}")
+        assert AgentHooks.missing_tool_error(call) is .None
+        assert (AgentCancel.is_cancelled() == false)
+        AgentCancel.cancel()
+        assert (AgentCancel.is_cancelled() == false)
+        AgentCancel.reset()
+    }
+}
+
+test "memory cancel toggles state" {
+    provide { AgentCancel.Memory } {
+        assert (AgentCancel.is_cancelled() == false)
+        AgentCancel.cancel()
+        assert AgentCancel.is_cancelled()
+        AgentCancel.reset()
+        assert (AgentCancel.is_cancelled() == false)
+    }
+}
+
+test "memory queue one-at-a-time preserves order" {
+    provide { AgentQueues.Memory } {
+        AgentQueues.enqueue_steering(t_user("one"))
+        AgentQueues.enqueue_steering(t_user("two"))
+        assert AgentQueues.has_any()
+        assert AgentQueues.steering_mode() == .OneAtATime
+        let peeked = AgentQueues.peek_steering()
+        assert peeked.len() == 1
+        let first = AgentQueues.take_steering()
+        assert first.len() == 1
+        assert first[0].timestamp_ms() == 1
+        let second = AgentQueues.take_steering()
+        assert second.len() == 1
+        assert AgentQueues.take_steering().len() == 0
+        AgentQueues.clear_steering()
+        assert AgentQueues.has_any() == false
+    }
+}
+
+test "memory queue all mode drains everything" {
+    provide { AgentQueues.Memory } {
+        AgentQueues.set_steering_mode(.All)
+        assert AgentQueues.steering_mode() == .All
+        AgentQueues.enqueue_steering(t_user("a"))
+        AgentQueues.enqueue_steering(t_user("b"))
+        assert AgentQueues.peek_steering().len() == 2
+        let drained = AgentQueues.take_steering()
+        assert drained.len() == 2
+        assert AgentQueues.take_steering().len() == 0
+        AgentQueues.enqueue_follow_up(t_user("f"))
+        assert AgentQueues.has_any()
+        AgentQueues.clear_follow_up()
+        assert AgentQueues.has_any() == false
+    }
+}
+
+test "scripted queues return scripted batches" {
+    let steering: Vec<Vec<AgentMessage>> = Vec.new()
+    let batch: Vec<AgentMessage> = Vec.new()
+    batch.push(t_user("injected"))
+    steering.push(batch)
+    let follows: Vec<Vec<AgentMessage>> = Vec.new()
+    provide { AgentQueues.Scripted(move steering, move follows) } {
+        assert AgentQueues.peek_steering().len() == 1
+        let got = AgentQueues.take_steering()
+        assert got.len() == 1
+        assert AgentQueues.take_steering().len() == 0
+        AgentQueues.enqueue_steering(t_user("ignored"))
+        assert AgentQueues.has_any() == false
+    }
+}
+
+test "scripted model streams deltas then final message" {
+    let model = t_model()
+    let deltas: Vec<AssistantDelta> = Vec.new()
+    deltas.push(AssistantDelta.Text { index: 0, delta: "hel" })
+    deltas.push(AssistantDelta.Text { index: 0, delta: "lo" })
+    let scripts: Vec<ModelScript> = Vec.new()
+    scripts.push(ModelScript { deltas, message: ModelScript.text("hello", model.clone()).message })
+    provide { Model.Scripted(move scripts) } {
+        let turn = Model.open(t_request(model.clone(), "hi"))?
+        assert ModelProbe.open_count() == 1
+        assert ModelProbe.requests().len() == 1
+        let .Some(first) = Model.next(turn)? else { fail AgentError.new("missing first delta") }
+        assert t_is_delta(first)
+        let .Some(second) = Model.next(turn)? else { fail AgentError.new("missing second delta") }
+        assert t_is_delta(second)
+        let .Some(third) = Model.next(turn)? else { fail AgentError.new("missing final") }
+        assert t_is_delta(third) == false
+        let last = Model.next(turn)?
+        assert last is .None
+        Model.close(turn)
+    }
+}
+
+test "scripted model fails when exhausted" {
+    let scripts: Vec<ModelScript> = Vec.new()
+    provide { Model.Scripted(move scripts) } {
+        let result = try { let _ = Model.open(t_request(t_model(), "hi"))?; true } catch { AgentError { .. } => false }
+        assert result == false
+    }
+}
+
+test "scripted tools prepare and execute by call id" {
+    let specs: Vec<ToolSpec> = Vec.new()
+    specs.push(ToolSpec.new("echo", "Echo", "Echo text"))
+    let scripts: Vec<ToolScript> = Vec.new()
+    let script = ToolScript.ok("c1", ToolResult.text("echoed"))
+    scripts.push(script)
+    provide { ToolRuntime.Scripted(move specs, move scripts) } {
+        assert ToolRuntime.specs().len() == 1
+        let call = t_tool_call("c1", "echo", "{\"text\":\"hi\"}")
+        let prepared = ToolRuntime.prepare(call.clone())?
+        assert prepared.label == "Echo"
+        let result = ToolRuntime.execute(call, prepared.args)?
+        assert result.content.len() == 1
+        assert result.is_error == false
+        assert ToolProbe.calls().len() == 1
+    }
+}
+
+test "scripted tools reject unknown tool bad json and scripted failure" {
+    let specs: Vec<ToolSpec> = Vec.new()
+    specs.push(ToolSpec.new("echo", "Echo", "Echo text"))
+    let scripts: Vec<ToolScript> = Vec.new()
+    scripts.push(ToolScript.fail("bad", "boom"))
+    provide { ToolRuntime.Scripted(move specs, move scripts) } {
+        let unknown = try { let _ = ToolRuntime.prepare(t_tool_call("u1", "missing", "{}"))?; true } catch { AgentError { .. } => false }
+        assert unknown == false
+        let malformed = try { let _ = ToolRuntime.prepare(t_tool_call("u2", "echo", "not json"))?; true } catch { AgentError { .. } => false }
+        assert malformed == false
+        let call = t_tool_call("bad", "echo", "{}")
+        let prepared = ToolRuntime.prepare(call.clone())?
+        let failed = try { let _ = ToolRuntime.execute(call, prepared.args)?; true } catch { AgentError { message } => message == "boom" }
+        assert failed
+    }
+}
