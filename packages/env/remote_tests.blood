@@ -1,0 +1,248 @@
+namespace env
+
+layer FailingTransport: EnvTransport {
+    fn exchange(_frame: Vec<u8>) -> Result<Vec<u8>, EnvError> {
+        Result.Err(EnvError.new(.Transport, "link down"))
+    }
+}
+
+test "env remote roundtrip file operations" {
+    let server_options = MemoryEnvOptions.default()
+    server_options.id = "server"
+    server_options.home = "/srv/home"
+    let remote_options = RemoteEnvOptions.new("remote-1", "/work/app")
+    provide { ExecutionEnv.Memory(move server_options), EnvTransport.InMemory } {
+        provide { ExecutionEnv.Remote(move remote_options) } {
+            let info = ExecutionEnv.info()
+            assert info.id == "remote-1"
+            assert info.platform == "linux"
+            assert info.arch == "x64"
+            assert info.home == "/srv/home"
+            assert info.cwd == "/work/app"
+
+            match ExecutionEnv.absolute_path("notes/a.txt") {
+                .Ok(path) => assert path == "/work/app/notes/a.txt",
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.join_path(["x", "..", "y"]) {
+                .Ok(path) => assert path == "y",
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.write_file("notes/a.txt", std.bytes.of_str("hello")) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.read_text_file("notes/a.txt") {
+                .Ok(text) => assert text == "hello",
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.append_file("notes/a.txt", std.bytes.of_str(" world")) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.truncate_file("notes/a.txt", 5u64) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.read_text_file("notes/a.txt") {
+                .Ok(text) => assert text == "hello",
+                .Err(_) => assert false,
+            }
+            let binary: Vec<u8> = Vec.new()
+            binary.push(0u8)
+            binary.push(255u8)
+            binary.push(7u8)
+            match ExecutionEnv.write_file("notes/bin.dat", binary) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.read_binary_file("notes/bin.dat") {
+                .Ok(bytes) => {
+                    assert bytes.len() == 3
+                    assert bytes[0] == 0u8
+                    assert bytes[1] == 255u8
+                    assert bytes[2] == 7u8
+                },
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.file_info("notes/a.txt") {
+                .Ok(found) => {
+                    assert found.name == "a.txt"
+                    assert found.path == "/work/app/notes/a.txt"
+                    assert found.kind == .File
+                    assert found.size == 5
+                },
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.list_dir("notes") {
+                .Ok(entries) => {
+                    assert entries.len() == 2
+                    assert entries[0].name == "a.txt"
+                    assert entries[1].name == "bin.dat"
+                },
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.rename_file("notes/a.txt", "notes/b.txt") {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.exists("notes/a.txt") {
+                .Ok(value) => assert !value,
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.exists("notes/b.txt") {
+                .Ok(value) => assert value,
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.canonical_path("notes/b.txt") {
+                .Ok(path) => assert path == "/work/app/notes/b.txt",
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.create_dir("empty/sub", true) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.remove("empty", true, false) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.exists("empty") {
+                .Ok(value) => assert !value,
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.create_temp_dir("tmp-") {
+                .Ok(path) => assert path == "/tmp/tmp-000001",
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.create_temp_file("f-", ".txt") {
+                .Ok(path) => assert path == "/tmp/f-000002.txt",
+                .Err(_) => assert false,
+            }
+            match write_text_file("notes/c.txt", "see") {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match append_text_file("notes/c.txt", " you") {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.read_text_file("notes/c.txt") {
+                .Ok(text) => assert text == "see you",
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "env remote exec and error mapping" {
+    let server_options = MemoryEnvOptions.default()
+    server_options.exec_script.push(
+        MemoryExecScript.ok(
+            ExecCommand.shell("echo hi"),
+            ExecResult.new(7, std.bytes.of_str("hi\n"), std.bytes.of_str("warn"), 12u64),
+        ),
+    )
+    server_options.exec_script.push(
+        MemoryExecScript.fail(
+            ExecCommand.shell("slow"),
+            ExecutionError.with_exit(.Timeout, "slow command", 9i64),
+        ),
+    )
+    let remote_options = RemoteEnvOptions.new("remote-2", "/work/app")
+    provide { ExecutionEnv.Memory(move server_options), EnvTransport.InMemory } {
+        provide { ExecutionEnv.Remote(move remote_options) } {
+            match ExecutionEnv.exec(ExecCommand.shell("echo hi"), ExecOptions.default()) {
+                .Ok(result) => {
+                    assert result.exit_code == 7
+                    assert result.duration_ms == 12
+                    assert result.stdout.len() == 3
+                    assert result.stdout[0] == 104u8
+                    assert result.stdout[1] == 105u8
+                    assert result.stdout[2] == 10u8
+                    assert result.stderr.len() == 4
+                    assert result.stderr[0] == 119u8
+                },
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.exec(ExecCommand.shell("slow"), ExecOptions.default()) {
+                .Ok(_) => assert false,
+                .Err(error) => {
+                    assert error.code == .Timeout
+                    assert error.message == "slow command"
+                    assert error.exit_code is .Some(9i64)
+                },
+            }
+            match ExecutionEnv.exec(ExecCommand.shell("missing"), ExecOptions.default()) {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .SpawnError,
+            }
+            match ExecutionEnv.read_text_file("missing.txt") {
+                .Ok(_) => assert false,
+                .Err(error) => {
+                    assert error.code == .NotFound
+                    assert error.path is .Some("/work/app/missing.txt")
+                },
+            }
+            match ExecutionEnv.remove("missing.txt", false, false) {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .NotFound,
+            }
+            let invalid: Vec<u8> = Vec.new()
+            invalid.push(255u8)
+            match ExecutionEnv.write_file("bad.txt", invalid) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            match ExecutionEnv.read_text_file("bad.txt") {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .Invalid,
+            }
+            match ExecutionEnv.rename_file("missing-source", "target") {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .NotFound,
+            }
+            match ExecutionEnv.file_info("notes") {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .NotFound,
+            }
+            ExecutionEnv.cleanup()
+        }
+    }
+}
+
+test "env remote transport failures map to errors and fallback info" {
+    let remote_options = RemoteEnvOptions.new("remote-fail", "/remote-root")
+    provide { ExecutionEnv.Memory(MemoryEnvOptions.default()), FailingTransport } {
+        provide { ExecutionEnv.Remote(move remote_options) } {
+            let info = ExecutionEnv.info()
+            assert info.id == "remote-fail"
+            assert info.cwd == "/remote-root"
+            assert info.platform == "linux"
+            assert info.arch == "x64"
+            assert info.home == "/home/user"
+
+            match ExecutionEnv.read_text_file("a.txt") {
+                .Ok(_) => assert false,
+                .Err(error) => {
+                    assert error.code == .Unknown
+                    assert error.message.contains("link down")
+                },
+            }
+            match ExecutionEnv.exec(ExecCommand.shell("echo hi"), ExecOptions.default()) {
+                .Ok(_) => assert false,
+                .Err(error) => {
+                    assert error.code == .Unknown
+                    assert error.message.contains("link down")
+                },
+            }
+            match ExecutionEnv.absolute_path("x") {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .Unknown,
+            }
+            match ExecutionEnv.join_path(["x"]) {
+                .Ok(_) => assert false,
+                .Err(error) => assert error.code == .Unknown,
+            }
+        }
+    }
+}

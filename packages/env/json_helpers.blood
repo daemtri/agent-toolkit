@@ -118,3 +118,120 @@ priv fn env_json_array_items(value: std.json.Value) -> Vec<std.json.Value> {
     }
     out
 }
+
+priv fn env_file_info_to_json(info: FileInfo) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(env_json_field_str("name", info.name))
+    parts.push(env_json_field_str("path", info.path))
+    parts.push(env_json_field_str("kind", FileKind.as_str(info.kind)))
+    parts.push(env_json_field_u64("size", info.size))
+    parts.push(env_json_field_u64("mtimeMs", info.mtime_ms))
+    env_json_object(parts)
+}
+
+priv fn env_file_info_from_value(value: std.json.Value) -> Option<FileInfo> {
+    let name = match env_json_get_str(value.clone(), "name") {
+        .Some(item) => item,
+        .None => return Option.None,
+    }
+    let path = match env_json_get_str(value.clone(), "path") {
+        .Some(item) => item,
+        .None => return Option.None,
+    }
+    let kind_text = match env_json_get_str(value.clone(), "kind") {
+        .Some(item) => item,
+        .None => return Option.None,
+    }
+    let kind = match FileKind.from_wire(kind_text) {
+        .Some(item) => item,
+        .None => return Option.None,
+    }
+    let size = env_json_get_u64(value.clone(), "size") ?? 0u64
+    let mtime_ms = env_json_get_u64(value, "mtimeMs") ?? 0u64
+    Option.Some(FileInfo {
+        name,
+        path,
+        kind,
+        size,
+        mtime_ms,
+    })
+}
+
+priv fn env_exec_command_to_json(cmd: ExecCommand) -> str {
+    match cmd {
+        .Shell { command } => {
+            let parts: Vec<str> = Vec.new()
+            parts.push(env_json_field_str("kind", "shell"))
+            parts.push(env_json_field_str("command", command))
+            env_json_object(parts)
+        },
+        .Argv { argv } => {
+            let items: Vec<str> = Vec.new()
+            for arg in argv {
+                items.push(env_json_quote(arg))
+            }
+            let parts: Vec<str> = Vec.new()
+            parts.push(env_json_field_str("kind", "argv"))
+            parts.push(env_json_field_raw("argv", env_json_array(items)))
+            env_json_object(parts)
+        },
+    }
+}
+
+priv fn env_exec_command_from_value(value: std.json.Value) -> Option<ExecCommand> {
+    let kind = env_json_get_str(value.clone(), "kind") ?? ""
+    if kind == "shell" {
+        match env_json_get_str(value, "command") {
+            .Some(command) => Option.Some(ExecCommand.shell(command)),
+            .None => Option.None,
+        }
+    } else if kind == "argv" {
+        let .Some(argv_value) = env_json_get(value, "argv") else {
+            return Option.None
+        }
+        let argv: Vec<str> = Vec.new()
+        for item in env_json_array_items(argv_value) {
+            match item.as_str() {
+                .Some(arg) => argv.push(arg.clone()),
+                .None => return Option.None,
+            }
+        }
+        Option.Some(ExecCommand.argv(argv))
+    } else {
+        Option.None
+    }
+}
+
+priv fn env_exec_options_to_json(options: ExecOptions) -> str {
+    let env_parts: Vec<str> = Vec.new()
+    for pair in options.env {
+        let item: Vec<str> = Vec.new()
+        item.push(env_json_field_str("name", pair.0.clone()))
+        item.push(env_json_field_str("value", pair.1.clone()))
+        env_parts.push(env_json_object(item))
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push(env_json_field_opt_str("cwd", options.cwd))
+    parts.push(env_json_field_raw("env", env_json_array(env_parts)))
+    parts.push(env_json_field_bool("inheritEnv", options.inherit_env))
+    parts.push(env_json_field_opt_u64("timeoutMs", options.timeout_ms))
+    env_json_object(parts)
+}
+
+priv fn env_exec_options_from_value(value: std.json.Value) -> ExecOptions {
+    let options = ExecOptions.default()
+    options.cwd = env_json_get_str(value.clone(), "cwd")
+    match env_json_get(value.clone(), "env") {
+        .Some(env_value) => {
+            for item in env_json_array_items(env_value) {
+                let name = env_json_get_str(item.clone(), "name") ?? ""
+                let val = env_json_get_str(item, "value") ?? ""
+                options.env.push((name, val))
+            }
+        },
+        .None => (),
+    }
+    options.inherit_env = env_json_get_bool(value.clone(), "inheritEnv") ?? true
+    options.timeout_ms = env_json_get_u64(value, "timeoutMs")
+    options
+}

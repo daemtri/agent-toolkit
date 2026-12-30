@@ -71,7 +71,7 @@ pub fn normalize_path(platform: str, path: str) -> str {
             out.push(std.text.join(segments, "\\"))
             out
         } else if segments.is_empty() {
-            ".".clone()
+            "."
         } else {
             std.text.join(segments, "\\")
         }
@@ -80,7 +80,7 @@ pub fn normalize_path(platform: str, path: str) -> str {
         out.push(std.text.join(segments, "/"))
         out
     } else if segments.is_empty() {
-        ".".clone()
+        "."
     } else {
         std.text.join(segments, "/")
     }
@@ -113,14 +113,14 @@ pub fn path_root(platform: str, path: str) -> str {
             out.push("\\")
             out
         } else if normalized.starts_with("\\") {
-            "\\".clone()
+            "\\"
         } else {
-            ".".clone()
+            "."
         }
     } else if normalized.starts_with("/") {
-        "/".clone()
+        "/"
     } else {
-        ".".clone()
+        "."
     }
 }
 
@@ -155,7 +155,7 @@ pub fn path_parent(platform: str, path: str) -> str {
     match path_last_separator(platform, normalized.clone()) {
         .Some(at) => {
             if at == 0 {
-                "/".clone()
+                "/"
             } else {
                 let prefix = normalized[0..at].clone()
                 if platform == "windows" && prefix.len() == 2 && prefix.byte(1) == 58u8 {
@@ -167,7 +167,7 @@ pub fn path_parent(platform: str, path: str) -> str {
                 }
             }
         },
-        .None => ".".clone(),
+        .None => ".",
     }
 }
 

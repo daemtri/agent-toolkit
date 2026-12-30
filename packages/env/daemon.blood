@@ -1,0 +1,371 @@
+namespace env
+
+priv fn daemon_encode(frame: Frame) -> Vec<u8> {
+    match encode_frame(frame) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new(),
+    }
+}
+
+priv fn daemon_ok_bytes(id: u32, json: str, payload: Vec<u8>) -> Vec<u8> {
+    daemon_encode(Frame.new(.Result, id, json.clone(), payload.clone()))
+}
+
+priv fn daemon_error_bytes(
+    id: u32,
+    code: str,
+    message: str,
+    path: Option<str>,
+    exit_code: Option<i64>,
+) -> Vec<u8> {
+    let parts: Vec<str> = Vec.new()
+    parts.push(env_json_field_str("code", code))
+    parts.push(env_json_field_str("message", message))
+    match path.clone() {
+        .Some(value) => parts.push(env_json_field_str("path", value)),
+        .None => (),
+    }
+    match exit_code {
+        .Some(value) => parts.push(env_json_field_i64("exitCode", value)),
+        .None => (),
+    }
+    let empty: Vec<u8> = Vec.new()
+    daemon_encode(Frame.new(.Error, id, env_json_object(parts), empty))
+}
+
+priv fn daemon_file_error(id: u32, error: FileError) -> Vec<u8> {
+    daemon_error_bytes(
+        id,
+        FileErrorCode.as_str(error.code),
+        error.message,
+        error.path,
+        .None,
+    )
+}
+
+priv fn daemon_exec_error(id: u32, error: ExecutionError) -> Vec<u8> {
+    daemon_error_bytes(
+        id,
+        ExecutionErrorCode.as_str(error.code),
+        error.message,
+        .None,
+        error.exit_code,
+    )
+}
+
+priv fn daemon_required_str(
+    id: u32,
+    root: std.json.Value,
+    key: str,
+) -> Result<str, Vec<u8>> {
+    match env_json_get_str(root, key) {
+        .Some(value) => Result.Ok(value),
+        .None => {
+            let message = "missing string field: "
+            message.push(key.clone())
+            Result.Err(daemon_error_bytes(id, "invalid", message, .None, .None))
+        },
+    }
+}
+
+priv fn daemon_required_u64(
+    id: u32,
+    root: std.json.Value,
+    key: str,
+) -> Result<u64, Vec<u8>> {
+    match env_json_get_u64(root, key) {
+        .Some(value) => Result.Ok(value),
+        .None => {
+            let message = "missing integer field: "
+            message.push(key.clone())
+            Result.Err(daemon_error_bytes(id, "invalid", message, .None, .None))
+        },
+    }
+}
+
+priv fn daemon_bool_or(root: std.json.Value, key: str, fallback: bool) -> bool {
+    match env_json_get_bool(root, key) {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+pub fn daemon_exchange(request_bytes: Vec<u8>) -> Vec<u8> needs { ExecutionEnv } {
+    match decode_frame(request_bytes) {
+        .Ok(frame) => daemon_handle_frame(move frame),
+        .Err(error) => daemon_error_bytes(
+            0u32,
+            "malformed_frame",
+            error.message,
+            .None,
+            .None,
+        ),
+    }
+}
+
+priv fn daemon_handle_frame(move frame: Frame) -> Vec<u8> needs { ExecutionEnv } {
+    let id = frame.id
+    if frame.kind == .Ping {
+        let empty: Vec<u8> = Vec.new()
+        return daemon_encode(Frame.new(.Ping, id, "{}", empty))
+    }
+    if frame.kind != .Request {
+        return daemon_error_bytes(id, "unsupported", "expected a request frame", .None, .None)
+    }
+    let .Some(root) = env_json_parse(frame.json.clone()) else {
+        return daemon_error_bytes(id, "invalid", "request JSON is invalid", .None, .None)
+    }
+    if !root.is_object() {
+        return daemon_error_bytes(id, "invalid", "request JSON must be an object", .None, .None)
+    }
+    let op = match env_json_get_str(root.clone(), "op") {
+        .Some(value) => value,
+        .None => return daemon_error_bytes(id, "invalid", "missing op", .None, .None),
+    }
+    if op == "hello" {
+        let info = ExecutionEnv.info()
+        let parts: Vec<str> = Vec.new()
+        parts.push(env_json_field_u64("protocol", PROTOCOL_VERSION.to_u64()))
+        parts.push(env_json_field_str("version", "0.1.0"))
+        parts.push(env_json_field_str("platform", info.platform))
+        parts.push(env_json_field_str("arch", info.arch))
+        parts.push(env_json_field_str("home", info.home))
+        parts.push(env_json_field_str("cwd", info.cwd))
+        let empty: Vec<u8> = Vec.new()
+        return daemon_ok_bytes(id, env_json_object(parts), empty)
+    }
+    if op == "readTextFile" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.read_text_file(path) {
+            .Ok(text) => {
+                let payload = std.bytes.of_str(text)
+                return daemon_ok_bytes(id, "{}", payload)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "readBinaryFile" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.read_binary_file(path) {
+            .Ok(payload) => return daemon_ok_bytes(id, "{}", payload),
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "writeFile" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.write_file(path, frame.payload) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "appendFile" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.append_file(path, frame.payload) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "truncateFile" {
+        let path = match daemon_required_str(id, root.clone(), "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        let size = match daemon_required_u64(id, root, "size") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.truncate_file(path, size) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "renameFile" {
+        let source = match daemon_required_str(id, root.clone(), "sourcePath") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        let destination = match daemon_required_str(id, root, "destinationPath") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.rename_file(source, destination) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "fileInfo" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.file_info(path) {
+            .Ok(info) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_file_info_to_json(info), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "listDir" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.list_dir(path) {
+            .Ok(entries) => {
+                let parts: Vec<str> = Vec.new()
+                for entry in entries {
+                    parts.push(env_file_info_to_json(entry))
+                }
+                let fields: Vec<str> = Vec.new()
+                fields.push(env_json_field_raw("entries", env_json_array(parts)))
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_json_object(fields), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "canonicalPath" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.canonical_path(path) {
+            .Ok(resolved) => {
+                let parts: Vec<str> = Vec.new()
+                parts.push(env_json_field_str("path", resolved))
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_json_object(parts), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "exists" {
+        let path = match daemon_required_str(id, root, "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        match ExecutionEnv.exists(path) {
+            .Ok(value) => {
+                let parts: Vec<str> = Vec.new()
+                parts.push(env_json_field_bool("exists", value))
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_json_object(parts), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "createDir" {
+        let path = match daemon_required_str(id, root.clone(), "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        let recursive = daemon_bool_or(root, "recursive", false)
+        match ExecutionEnv.create_dir(path, recursive) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "remove" {
+        let path = match daemon_required_str(id, root.clone(), "path") {
+            .Ok(value) => value,
+            .Err(bytes) => return bytes,
+        }
+        let recursive = daemon_bool_or(root.clone(), "recursive", false)
+        let force = daemon_bool_or(root, "force", false)
+        match ExecutionEnv.remove(path, recursive, force) {
+            .Ok(_) => {
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, "{}", empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "createTempDir" {
+        let prefix = env_json_get_str(root, "prefix") ?? ""
+        match ExecutionEnv.create_temp_dir(prefix) {
+            .Ok(path) => {
+                let parts: Vec<str> = Vec.new()
+                parts.push(env_json_field_str("path", path))
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_json_object(parts), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "createTempFile" {
+        let prefix = env_json_get_str(root.clone(), "prefix") ?? ""
+        let suffix = env_json_get_str(root, "suffix") ?? ""
+        match ExecutionEnv.create_temp_file(prefix, suffix) {
+            .Ok(path) => {
+                let parts: Vec<str> = Vec.new()
+                parts.push(env_json_field_str("path", path))
+                let empty: Vec<u8> = Vec.new()
+                return daemon_ok_bytes(id, env_json_object(parts), empty)
+            },
+            .Err(error) => return daemon_file_error(id, error),
+        }
+    }
+    if op == "exec" {
+        let .Some(command_value) = env_json_get(root.clone(), "command") else {
+            return daemon_error_bytes(id, "spawn_error", "missing command", .None, .None)
+        }
+        let .Some(command) = env_exec_command_from_value(command_value) else {
+            return daemon_error_bytes(id, "spawn_error", "invalid command", .None, .None)
+        }
+        let options = match env_json_get(root, "options") {
+            .Some(options_value) => env_exec_options_from_value(options_value),
+            .None => ExecOptions.default(),
+        }
+        match ExecutionEnv.exec(command, options) {
+            .Ok(result) => {
+                let stdout_len = result.stdout.len()
+                let bytes = std.bytes.Bytes.with_capacity(stdout_len + result.stderr.len())
+                bytes.push_bytes(result.stdout)
+                bytes.push_bytes(result.stderr)
+                let payload = std.bytes.Bytes.into_vec(move bytes)
+                let parts: Vec<str> = Vec.new()
+                parts.push(env_json_field_i64("exitCode", result.exit_code))
+                parts.push(env_json_field_u64("stdoutLength", stdout_len))
+                parts.push(env_json_field_u64("durationMs", result.duration_ms))
+                return daemon_ok_bytes(id, env_json_object(parts), payload)
+            },
+            .Err(error) => return daemon_exec_error(id, error),
+        }
+    }
+    if op == "cleanup" {
+        ExecutionEnv.cleanup()
+        let empty: Vec<u8> = Vec.new()
+        return daemon_ok_bytes(id, "{}", empty)
+    }
+    let message = "unknown op: "
+    message.push(op)
+    daemon_error_bytes(id, "unsupported", message, .None, .None)
+}

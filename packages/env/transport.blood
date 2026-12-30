@@ -1,0 +1,9 @@
+namespace env
+
+/// In-process transport: each exchange runs the daemon dispatcher against the
+/// inner `ExecutionEnv`. Useful for tests and local embedded remote layers.
+pub layer EnvTransport.InMemory: EnvTransport needs { ExecutionEnv } {
+    fn exchange(frame: Vec<u8>) -> Result<Vec<u8>, EnvError> {
+        Result.Ok(daemon_exchange(frame))
+    }
+}

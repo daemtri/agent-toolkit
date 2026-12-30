@@ -1,0 +1,534 @@
+namespace env
+
+@derive(Show)
+pub struct RemoteEnvOptions {
+    pub id: str,
+    pub cwd: str,
+    pub protocol_version: u32,
+}
+
+pub fn RemoteEnvOptions.new(move id: str, move cwd: str) -> RemoteEnvOptions {
+    RemoteEnvOptions {
+        id,
+        cwd,
+        protocol_version: PROTOCOL_VERSION,
+    }
+}
+
+@derive(Show)
+priv struct RemoteHello {
+    platform: str,
+    arch: str,
+    home: str,
+}
+
+priv struct RemoteState {
+    id: str,
+    cwd: str,
+    protocol_version: u32,
+    next_id: u32,
+    hello: Option<RemoteHello>,
+}
+
+priv fn remote_state_new(move options: RemoteEnvOptions) -> std.sync.Mutex<RemoteState> {
+    std.sync.Mutex.new(RemoteState {
+        id: options.id,
+        cwd: options.cwd,
+        protocol_version: options.protocol_version,
+        next_id: 0,
+        hello: Option.None,
+    })
+}
+
+priv enum RemoteResponse {
+    Ok { json: str, payload: Vec<u8> },
+    Fail {
+        code: str,
+        message: str,
+        path: Option<str>,
+        exit_code: Option<i64>,
+    },
+}
+
+priv fn remote_request(
+    state: std.sync.Mutex<RemoteState>,
+    request_json: str,
+    payload: Vec<u8>,
+) -> Result<RemoteResponse, EnvError> needs { EnvTransport } {
+    let id = std.sync.Mutex.with<RemoteState, u32>(state, |mut st: RemoteState| -> u32 {
+        let current = st.next_id
+        st.next_id += 1
+        current
+    })
+    let frame = Frame.new(.Request, id, request_json.clone(), payload.clone())
+    let request_bytes = match encode_frame(frame) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return Result.Err(error),
+    }
+    let response_bytes = match EnvTransport.exchange(request_bytes) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return Result.Err(error),
+    }
+    let response = match decode_frame(response_bytes) {
+        .Ok(frame) => frame,
+        .Err(error) => return Result.Err(error),
+    }
+    if response.id != id {
+        return Result.Err(EnvError.new(.UnexpectedFrame, "response id does not match request"))
+    }
+    if response.kind == .Result {
+        return Result.Ok(RemoteResponse.Ok {
+            json: response.json,
+            payload: response.payload,
+        })
+    }
+    if response.kind == .Error {
+        let .Some(root) = env_json_parse(response.json.clone()) else {
+            return Result.Err(EnvError.new(.Protocol, "error frame JSON is invalid"))
+        }
+        let code = env_json_get_str(root.clone(), "code") ?? "unknown"
+        let message = env_json_get_str(root.clone(), "message") ?? "remote error"
+        let path = env_json_get_str(root.clone(), "path")
+        let exit_code = env_json_get_i64(root, "exitCode")
+        return Result.Ok(RemoteResponse.Fail {
+            code,
+            message,
+            path,
+            exit_code,
+        })
+    }
+    Result.Err(EnvError.new(.UnexpectedFrame, "unexpected response frame kind"))
+}
+
+priv fn remote_hello(
+    state: std.sync.Mutex<RemoteState>,
+) -> Result<EnvInfo, EnvError> needs { EnvTransport } {
+    let cached = std.sync.Mutex.with<RemoteState, Option<EnvInfo>>(state, |mut st: RemoteState| -> Option<EnvInfo> {
+        match st.hello.clone() {
+            .Some(hello) => Option.Some(EnvInfo {
+                id: st.id.clone(),
+                platform: hello.platform,
+                arch: hello.arch,
+                home: hello.home,
+                cwd: st.cwd.clone(),
+            }),
+            .None => Option.None,
+        }
+    })
+    match cached {
+        .Some(info) => return Result.Ok(info),
+        .None => (),
+    }
+    let protocol = std.sync.Mutex.with<RemoteState, u32>(state, |mut st: RemoteState| -> u32 {
+        st.protocol_version
+    })
+    let parts: Vec<str> = Vec.new()
+    parts.push(env_json_field_str("op", "hello"))
+    parts.push(env_json_field_u64("protocol", protocol.to_u64()))
+    let request_json = env_json_object(parts)
+    let response = match remote_request(state, request_json, Vec.new()) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    match response {
+        .Ok { json, .. } => {
+            let .Some(root) = env_json_parse(json) else {
+                return Result.Err(EnvError.new(.Protocol, "hello response JSON is invalid"))
+            }
+            let remote_protocol = match env_json_get_u64(root.clone(), "protocol") {
+                .Some(value) => value,
+                .None => return Result.Err(EnvError.new(.Protocol, "hello response missing protocol")),
+            }
+            if remote_protocol != protocol.to_u64() {
+                return Result.Err(EnvError.new(.Unsupported, "protocol version mismatch"))
+            }
+            let platform = match env_json_get_str(root.clone(), "platform") {
+                .Some(value) => value,
+                .None => return Result.Err(EnvError.new(.Protocol, "hello response missing platform")),
+            }
+            let arch = match env_json_get_str(root.clone(), "arch") {
+                .Some(value) => value,
+                .None => return Result.Err(EnvError.new(.Protocol, "hello response missing arch")),
+            }
+            let home = match env_json_get_str(root, "home") {
+                .Some(value) => value,
+                .None => return Result.Err(EnvError.new(.Protocol, "hello response missing home")),
+            }
+            let hello = RemoteHello { platform, arch, home }
+            let info = std.sync.Mutex.with<RemoteState, EnvInfo>(state, |mut st: RemoteState| -> EnvInfo {
+                let snapshot = hello.clone()
+                st.hello = Option.Some(snapshot.clone())
+                EnvInfo {
+                    id: st.id.clone(),
+                    platform: snapshot.platform,
+                    arch: snapshot.arch,
+                    home: snapshot.home,
+                    cwd: st.cwd.clone(),
+                }
+            })
+            Result.Ok(info)
+        },
+        .Fail { message, .. } => Result.Err(EnvError.new(.Remote, message)),
+    }
+}
+
+priv fn remote_resolve_path(
+    state: std.sync.Mutex<RemoteState>,
+    path: str,
+) -> Result<str, FileError> needs { EnvTransport } {
+    let info = match remote_hello(state) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(FileError.new(.Unknown, error.message)),
+    }
+    resolve_path(info, path)
+}
+
+priv fn remote_file_reply(
+    response: RemoteResponse,
+    resolved_path: str,
+) -> Result<(str, Vec<u8>), FileError> {
+    match response {
+        .Ok { json, payload } => Result.Ok((json.clone(), payload.clone())),
+        .Fail { code, message, path, .. } => {
+            let error_code = FileErrorCode.from_wire(code) ?? FileErrorCode.Unknown
+            let error_path = match path.clone() {
+                .Some(value) => value.clone(),
+                .None => resolved_path.clone(),
+            }
+            Result.Err(FileError.at(error_code, message.clone(), error_path))
+        },
+    }
+}
+
+priv fn remote_file_send(
+    state: std.sync.Mutex<RemoteState>,
+    resolved: str,
+    request_json: str,
+    payload: Vec<u8>,
+) -> Result<(str, Vec<u8>), FileError> needs { EnvTransport } {
+    match remote_request(state, request_json, payload) {
+        .Ok(response) => remote_file_reply(response, resolved),
+        .Err(error) => Result.Err(FileError.at(.Unknown, error.message, resolved.clone())),
+    }
+}
+
+priv fn remote_file_op(
+    state: std.sync.Mutex<RemoteState>,
+    path: str,
+    op: str,
+    extra_fields: Vec<str>,
+    payload: Vec<u8>,
+) -> Result<(str, Vec<u8>), FileError> needs { EnvTransport } {
+    let resolved = match remote_resolve_path(state, path) {
+        .Ok(value) => value,
+        .Err(error) => return Result.Err(error),
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push(env_json_field_str("op", op))
+    parts.push(env_json_field_str("path", resolved.clone()))
+    for field in extra_fields {
+        parts.push(field.clone())
+    }
+    let request_json = env_json_object(parts)
+    remote_file_send(state, resolved, request_json, payload)
+}
+
+priv fn remote_parse_path_response(
+    json: str,
+    fallback_path: str,
+) -> Result<str, FileError> {
+    let .Some(root) = env_json_parse(json) else {
+        return Result.Err(FileError.at(.Unknown, "invalid remote response JSON", fallback_path.clone()))
+    }
+    match env_json_get_str(root, "path") {
+        .Some(path) => Result.Ok(path),
+        .None => Result.Err(FileError.at(.Unknown, "remote response missing path", fallback_path.clone())),
+    }
+}
+
+priv fn remote_parse_bool_response(
+    json: str,
+    key: str,
+    fallback_path: str,
+) -> Result<bool, FileError> {
+    let .Some(root) = env_json_parse(json) else {
+        return Result.Err(FileError.at(.Unknown, "invalid remote response JSON", fallback_path.clone()))
+    }
+    match env_json_get_bool(root, key) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(FileError.at(.Unknown, "remote response missing boolean", fallback_path.clone())),
+    }
+}
+
+pub layer ExecutionEnv.Remote(move options: RemoteEnvOptions): ExecutionEnv
+needs { ExecutionEnv, EnvTransport } {
+    let state: std.sync.Mutex<RemoteState> = remote_state_new(move options)
+
+    fn info() -> EnvInfo {
+        match remote_hello(state) {
+            .Ok(info) => info,
+            .Err(_) => {
+                let base = ExecutionEnv.info()
+                let id = std.sync.Mutex.with<RemoteState, str>(state, |mut st: RemoteState| -> str {
+                    st.id.clone()
+                })
+                let cwd = std.sync.Mutex.with<RemoteState, str>(state, |mut st: RemoteState| -> str {
+                    st.cwd.clone()
+                })
+                EnvInfo {
+                    id,
+                    platform: base.platform,
+                    arch: base.arch,
+                    home: base.home,
+                    cwd,
+                }
+            },
+        }
+    }
+
+    fn absolute_path(path: str) -> Result<str, FileError> {
+        remote_resolve_path(state, path)
+    }
+
+    fn join_path(parts: Vec<str>) -> Result<str, FileError> {
+        let info = match remote_hello(state) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(FileError.new(.Unknown, error.message)),
+        }
+        env.join_path(info, parts)
+    }
+
+    fn read_text_file(path: str) -> Result<str, FileError> {
+        let reply = match remote_file_op(state, path, "readTextFile", Vec.new(), Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        let payload = reply.1
+        match try std.text.from_utf8(payload) {
+            .Ok(text) => Result.Ok(text),
+            .Err(_) => Result.Err(FileError.at(
+                .Invalid,
+                "file is not valid UTF-8",
+                path.clone(),
+            )),
+        }
+    }
+
+    fn read_binary_file(path: str) -> Result<Vec<u8>, FileError> {
+        match remote_file_op(state, path, "readBinaryFile", Vec.new(), Vec.new()) {
+            .Ok(reply) => Result.Ok(reply.1),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn write_file(path: str, content: Vec<u8>) -> Result<(), FileError> {
+        match remote_file_op(state, path, "writeFile", Vec.new(), content) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn append_file(path: str, content: Vec<u8>) -> Result<(), FileError> {
+        match remote_file_op(state, path, "appendFile", Vec.new(), content) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn truncate_file(path: str, size: u64) -> Result<(), FileError> {
+        let fields: Vec<str> = Vec.new()
+        fields.push(env_json_field_u64("size", size))
+        match remote_file_op(state, path, "truncateFile", fields, Vec.new()) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn rename_file(source_path: str, destination_path: str) -> Result<(), FileError> {
+        let info = match remote_hello(state) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(FileError.new(.Unknown, error.message)),
+        }
+        let source = match resolve_path(info.clone(), source_path) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        let destination = match resolve_path(info, destination_path) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        let parts: Vec<str> = Vec.new()
+        parts.push(env_json_field_str("op", "renameFile"))
+        parts.push(env_json_field_str("sourcePath", source.clone()))
+        parts.push(env_json_field_str("destinationPath", destination))
+        let request_json = env_json_object(parts)
+        match remote_file_send(state, source, request_json, Vec.new()) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn file_info(path: str) -> Result<FileInfo, FileError> {
+        let reply = match remote_file_op(state, path.clone(), "fileInfo", Vec.new(), Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        let .Some(root) = env_json_parse(reply.0) else {
+            return Result.Err(FileError.at(.Unknown, "invalid fileInfo response", path.clone()))
+        }
+        match env_file_info_from_value(root) {
+            .Some(info) => Result.Ok(info),
+            .None => Result.Err(FileError.at(.Unknown, "invalid fileInfo response", path.clone())),
+        }
+    }
+
+    fn list_dir(path: str) -> Result<Vec<FileInfo>, FileError> {
+        let reply = match remote_file_op(state, path.clone(), "listDir", Vec.new(), Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        let .Some(root) = env_json_parse(reply.0) else {
+            return Result.Err(FileError.at(.Unknown, "invalid listDir response", path.clone()))
+        }
+        let entries_value = match env_json_get(root, "entries") {
+            .Some(value) => value,
+            .None => return Result.Err(FileError.at(.Unknown, "listDir response missing entries", path.clone())),
+        }
+        let out: Vec<FileInfo> = Vec.new()
+        for item in env_json_array_items(entries_value) {
+            match env_file_info_from_value(item) {
+                .Some(info) => out.push(info),
+                .None => return Result.Err(FileError.at(.Unknown, "invalid listDir entry", path.clone())),
+            }
+        }
+        Result.Ok(out)
+    }
+
+    fn canonical_path(path: str) -> Result<str, FileError> {
+        let reply = match remote_file_op(state, path.clone(), "canonicalPath", Vec.new(), Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        remote_parse_path_response(reply.0, path)
+    }
+
+    fn exists(path: str) -> Result<bool, FileError> {
+        let reply = match remote_file_op(state, path.clone(), "exists", Vec.new(), Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        remote_parse_bool_response(reply.0, "exists", path)
+    }
+
+    fn create_dir(path: str, recursive: bool) -> Result<(), FileError> {
+        let fields: Vec<str> = Vec.new()
+        fields.push(env_json_field_bool("recursive", recursive))
+        match remote_file_op(state, path, "createDir", fields, Vec.new()) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn remove(path: str, recursive: bool, force: bool) -> Result<(), FileError> {
+        let fields: Vec<str> = Vec.new()
+        fields.push(env_json_field_bool("recursive", recursive))
+        fields.push(env_json_field_bool("force", force))
+        match remote_file_op(state, path, "remove", fields, Vec.new()) {
+            .Ok(_) => Result.Ok(()),
+            .Err(error) => Result.Err(error),
+        }
+    }
+
+    fn create_temp_dir(prefix: str) -> Result<str, FileError> {
+        let fields: Vec<str> = Vec.new()
+        fields.push(env_json_field_str("prefix", prefix))
+        let reply = match remote_file_op(state, "/", "createTempDir", fields, Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        remote_parse_path_response(reply.0, "/")
+    }
+
+    fn create_temp_file(prefix: str, suffix: str) -> Result<str, FileError> {
+        let fields: Vec<str> = Vec.new()
+        fields.push(env_json_field_str("prefix", prefix))
+        fields.push(env_json_field_str("suffix", suffix))
+        let reply = match remote_file_op(state, "/", "createTempFile", fields, Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(error),
+        }
+        remote_parse_path_response(reply.0, "/")
+    }
+
+    fn exec(command: ExecCommand, options: ExecOptions) -> Result<ExecResult, ExecutionError> {
+        let info = match remote_hello(state) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(ExecutionError.new(.Unknown, error.message)),
+        }
+        let resolved_cwd: Option<str> = match options.cwd.clone() {
+            .Some(cwd) => match resolve_path(info, cwd) {
+                .Ok(value) => Option.Some(value),
+                .Err(error) => return Result.Err(ExecutionError.new(.SpawnError, error.message)),
+            },
+            .None => Option.None,
+        }
+        let resolved_options = ExecOptions {
+            cwd: resolved_cwd,
+            env: options.env.clone(),
+            inherit_env: options.inherit_env,
+            timeout_ms: options.timeout_ms,
+        }
+        let parts: Vec<str> = Vec.new()
+        parts.push(env_json_field_str("op", "exec"))
+        parts.push(env_json_field_raw("command", env_exec_command_to_json(command)))
+        parts.push(env_json_field_raw("options", env_exec_options_to_json(resolved_options)))
+        let request_json = env_json_object(parts)
+        let response = match remote_request(state, request_json, Vec.new()) {
+            .Ok(value) => value,
+            .Err(error) => return Result.Err(ExecutionError.new(.Unknown, error.message)),
+        }
+        match response {
+            .Ok { json, payload } => {
+                let .Some(root) = env_json_parse(json) else {
+                    return Result.Err(ExecutionError.new(.Unknown, "invalid exec response JSON"))
+                }
+                let exit_code = match env_json_get_i64(root.clone(), "exitCode") {
+                    .Some(value) => value,
+                    .None => return Result.Err(ExecutionError.new(.Unknown, "exec response missing exitCode")),
+                }
+                let stdout_len = match env_json_get_u64(root.clone(), "stdoutLength") {
+                    .Some(value) => value,
+                    .None => return Result.Err(ExecutionError.new(.Unknown, "exec response missing stdoutLength")),
+                }
+                if stdout_len > payload.len() {
+                    return Result.Err(ExecutionError.new(.Unknown, "exec payload length mismatch"))
+                }
+                let duration_ms = env_json_get_u64(root, "durationMs") ?? 0u64
+                let stdout = payload.slice(0, stdout_len)
+                let stderr = payload.slice(stdout_len, payload.len())
+                Result.Ok(ExecResult {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    duration_ms,
+                })
+            },
+            .Fail { code, message, exit_code, .. } => {
+                let error_code = ExecutionErrorCode.from_wire(code) ?? ExecutionErrorCode.Unknown
+                Result.Err(ExecutionError {
+                    code: error_code,
+                    message,
+                    exit_code,
+                })
+            },
+        }
+    }
+
+    fn cleanup() {
+        let empty: Vec<u8> = Vec.new()
+        match remote_request(state, "{\"op\":\"cleanup\"}", empty) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
