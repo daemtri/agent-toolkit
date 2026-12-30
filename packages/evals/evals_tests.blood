@@ -6,7 +6,7 @@ test "eval runner passes text output case" {
     let model = case.model.clone()
 
     let scripts: Vec<agent_core.ModelScript> = Vec.new()
-    scripts.push(agent_core.ModelScript.text("The answer is 42.", model.clone()))
+    scripts.push(agent_core.ModelScript.text("The answer is 42.", model))
     let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
     let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
 
@@ -79,7 +79,7 @@ test "eval runner reports text tool and runtime failures" {
     let case = EvalCase.new("text-fail", "Greet me", "expected greeting")
     let model = case.model.clone()
     let scripts: Vec<agent_core.ModelScript> = Vec.new()
-    scripts.push(agent_core.ModelScript.text("different", model.clone()))
+    scripts.push(agent_core.ModelScript.text("different", model))
     let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
     let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
     provide {
@@ -103,7 +103,7 @@ test "eval runner reports text tool and runtime failures" {
     let model2 = tool_case.model.clone()
     tool_case.expected_tools.push("lookup")
     let scripts2: Vec<agent_core.ModelScript> = Vec.new()
-    scripts2.push(agent_core.ModelScript.text("done", model2.clone()))
+    scripts2.push(agent_core.ModelScript.text("done", model2))
     let tool_specs2: Vec<agent_core.ToolSpec> = Vec.new()
     let tool_scripts2: Vec<agent_core.ToolScript> = Vec.new()
     provide {
@@ -125,7 +125,7 @@ test "eval runner reports text tool and runtime failures" {
 
     let error_case = EvalCase.new("runtime-fail", "Will fail", "")
     let model3 = error_case.model.clone()
-    let failed_message = agent_core.ModelScript.text("", model3.clone()).message
+    let failed_message = agent_core.ModelScript.text("", model3).message
     failed_message.stop_reason = .Error
     failed_message.error_message = .Some("provider unavailable")
     let scripts3: Vec<agent_core.ModelScript> = Vec.new()
