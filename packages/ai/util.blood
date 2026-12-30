@@ -46,3 +46,31 @@ pub fn content_text_view(content: [Content]) -> str {
     }
     std.text.join(parts, "")
 }
+
+pub fn content_has_image(content: Vec<Content>) -> bool {
+    for block in content {
+        if block is .Image { .. } {
+            return true
+        }
+    }
+    false
+}
+
+pub fn reasoning_effort(level: ThinkingLevel) -> str {
+    match level {
+        .Off => "",
+        .Minimal | .Low => "low",
+        .Medium => "medium",
+        .High | .XHigh | .Max => "high",
+    }
+}
+
+pub fn thinking_budget_for(level: ThinkingLevel) -> u64 {
+    match level {
+        .Off => 0,
+        .Minimal => 512,
+        .Low => 1024,
+        .Medium => 2048,
+        .High | .XHigh | .Max => 4096,
+    }
+}

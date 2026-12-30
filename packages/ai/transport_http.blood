@@ -1,35 +1,48 @@
 namespace ai
 
-/// Real HTTP transport backed by `pkg/http`'s buffered `http.Client`.
-/// Certificate validation/TLS in `pkg/http` is pre-alpha; applications that do
-/// not need live requests can use `Transport.Faux` or their own layer.
-pub layer Transport.Http: Transport needs { http.Client } {
+priv fn build_http_request(req: TransportRequest) -> http.ClientRequest fails { PiError } {
+    let request = match req.method {
+        "GET" => http.ClientRequest.get(req.url),
+        "PUT" => http.ClientRequest.put(req.url),
+        "PATCH" => http.ClientRequest.patch(req.url),
+        "DELETE" => http.ClientRequest.delete(req.url),
+        _ => http.ClientRequest.post(req.url),
+    }
+    let request = if req.body.is_empty() {
+        request
+    } else {
+        request.with_text_body(req.body)
+    }
+    let current = request
+    for header in req.headers {
+        let added = try current.with_header(header.0.clone(), header.1.clone())
+        match added {
+            .Ok(next) => {
+                current = next
+            },
+            .Err(error) => {
+                fail PiError.new("invalid HTTP header: ${error}")
+            },
+        }
+    }
+    current
+}
+
+/// Real HTTP transport backed by `pkg/http`.
+/// `config` controls streaming safety bounds (cleartext and private addresses
+/// are refused by default; local tests can opt into them explicitly).
+pub layer Transport.Http(config: http.StreamConfig): Transport
+needs {
+    http.Client,
+    http.Tls,
+    http.HostLookup,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
     fn send(req: TransportRequest) -> TransportResponse fails { PiError } {
-        let request = match req.method {
-            "GET" => http.ClientRequest.get(req.url),
-            "PUT" => http.ClientRequest.put(req.url),
-            "PATCH" => http.ClientRequest.patch(req.url),
-            "DELETE" => http.ClientRequest.delete(req.url),
-            _ => http.ClientRequest.post(req.url),
-        }
-        let request = if req.body.is_empty() {
-            request
-        } else {
-            request.with_text_body(req.body)
-        }
-        let current = request
-        for header in req.headers {
-            let added = try current.with_header(header.0.clone(), header.1.clone())
-            match added {
-                .Ok(next) => {
-                    current = next
-                },
-                .Err(error) => {
-                    fail PiError.new("invalid HTTP header: ${error}")
-                },
-            }
-        }
-        let response = try http.Client.execute(current)
+        let request = build_http_request(req)?
+        let response = try http.Client.execute(request)
         match response {
             .Ok(resp) => {
                 let body = match try std.text.from_utf8(resp.body) {
@@ -39,6 +52,30 @@ pub layer Transport.Http: Transport needs { http.Client } {
                 TransportResponse { status: resp.status, headers: Vec.new(), body }
             },
             .Err(error) => fail PiError.new("HTTP transport error: ${error}"),
+        }
+    }
+
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError } {
+        let request = build_http_request(req)?
+        let stream = match try http.HttpStream.open(request, config) {
+            .Ok(value) => value,
+            .Err(error) => fail PiError.new("HTTP stream open failed: ${error}"),
+        }
+        defer http.HttpStream.close(move stream)
+        let status = http.HttpStream.status(stream)
+        if status < 200 || status >= 300 {
+            let body = match try http.HttpStream.read_all_text(mut stream) {
+                .Ok(text) => text,
+                .Err(error) => fail PiError.new("HTTP stream read failed: ${error}"),
+            }
+            return TransportResponse { status, headers: Vec.new(), body }
+        }
+        let streamed = try http.HttpStream.for_each_sse(mut stream, |event: http.SseEvent| -> bool {
+            on_data(event.data.clone())
+        })
+        match streamed {
+            .Ok(_) => TransportResponse { status, headers: Vec.new(), body: "" },
+            .Err(error) => fail PiError.new("HTTP SSE stream failed: ${error}"),
         }
     }
 }

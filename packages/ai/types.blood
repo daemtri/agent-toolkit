@@ -286,6 +286,7 @@ pub struct StreamOptions {
     pub headers: Vec<(str, str)>,
     pub metadata_json: str,
     pub api_key: Option<str>,
+    pub thinking_budget: Option<u64>,
 }
 
 pub fn StreamOptions.default() -> StreamOptions {
@@ -298,6 +299,7 @@ pub fn StreamOptions.default() -> StreamOptions {
         headers: Vec.new(),
         metadata_json: "",
         api_key: .None,
+        thinking_budget: .None,
     }
 }
 

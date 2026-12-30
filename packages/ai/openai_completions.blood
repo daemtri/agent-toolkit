@@ -1,5 +1,25 @@
 namespace ai
 
+priv fn oai_user_content_json(content: Vec<Content>) -> str {
+    if !content_has_image(content) {
+        return json_quote(content_text(content))
+    }
+    let blocks: Vec<str> = Vec.new()
+    for block in content {
+        match block {
+            .Text { text } => blocks.push("{\"type\":\"text\",\"text\":${json_quote(text)}}"),
+            .Image { data, mime_type } => {
+                blocks.push("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:${mime_type};base64,${data}\"}}")
+            },
+            _ => (),
+        }
+    }
+    let out = "["
+    out.push(std.text.join(blocks, ","))
+    out.push("]")
+    out
+}
+
 priv fn oai_messages_json(context: Context) -> str {
     let items: Vec<str> = Vec.new()
     match context.system_prompt {
@@ -12,8 +32,8 @@ priv fn oai_messages_json(context: Context) -> str {
                 items.push("{\"role\":\"system\",\"content\":${json_quote(system.content)}}")
             },
             .User(user) => {
-                let text = content_text(user.content)
-                items.push("{\"role\":\"user\",\"content\":${json_quote(text)}}")
+                let content = oai_user_content_json(user.content)
+                items.push("{\"role\":\"user\",\"content\":${content}}")
             },
             .Assistant(assistant) => {
                 let text = content_text(assistant.content)
@@ -81,6 +101,15 @@ pub fn build_openai_completions_request(
         .Some(value) => body.push(",\"max_tokens\":${value}"),
         .None => (),
     }
+    match options.reasoning {
+        .Some(level) => {
+            let effort = reasoning_effort(level)
+            if !effort.is_empty() {
+                body.push(",\"reasoning_effort\":${json_quote(effort)}")
+            }
+        },
+        .None => (),
+    }
     if !context.tools.is_empty() {
         body.push(",\"tools\":[${oai_tools_json(context.tools)}]")
     }
@@ -134,7 +163,10 @@ priv fn parse_usage_from_value(value: std.json.Value) -> Usage {
 }
 
 pub fn parse_openai_completions_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
-    let events = sse_data_events(body)
+    parse_openai_completions_events(model, sse_data_events(body))
+}
+
+pub fn parse_openai_completions_events(model: Model, events: Vec<str>) -> AssistantStream needs { std.sys.Clock } {
     let acc = StreamAccumulator.new(model)
     acc.start()
 
@@ -269,7 +301,11 @@ pub fn stream_openai_completions(
 ) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
     let api_key = resolve_api_key(model, options)
     let request = build_openai_completions_request(model, context, options, api_key)
-    let response = match try Transport.send(request) {
+    let events: Vec<str> = Vec.new()
+    let response = match try Transport.stream_sse(request, |data: str| -> bool {
+        events.push(data.clone())
+        true
+    }) {
         .Ok(value) => value,
         .Err(error) => return error_stream(model, .Error, error.message),
     }
@@ -277,10 +313,10 @@ pub fn stream_openai_completions(
         let message = provider_error_message(response.status, response.body)
         return error_stream(model, .Error, move message)
     }
-    if sse_data_events(response.body).is_empty() {
+    if events.is_empty() {
         return error_stream(model, .Error, "provider returned no SSE events")
     }
-    parse_openai_completions_sse(model, response.body)
+    parse_openai_completions_events(model, events)
 }
 
 pub fn complete_openai_completions(

@@ -39,7 +39,11 @@ priv fn anthropic_content_json(content: Vec<Content>, for_assistant: bool) -> st
                     blocks.push("{\"type\":\"thinking\",\"thinking\":${json_quote(text)}}")
                 }
             },
-            .Image { .. } => (),
+            .Image { data, mime_type } => {
+                if !for_assistant {
+                    blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_quote(mime_type)},\"data\":${json_quote(data)}}}")
+                }
+            },
         }
     }
     std.text.join(blocks, ",")
@@ -109,6 +113,20 @@ pub fn build_anthropic_messages_request(
         .Some(value) => body.push(",\"temperature\":${value}"),
         .None => (),
     }
+    match options.reasoning {
+        .Some(level) => {
+            if level != .Off {
+                let requested_budget = options.thinking_budget ?? thinking_budget_for(level)
+                let budget = if max_tokens > 1 && requested_budget >= max_tokens {
+                    max_tokens - 1
+                } else {
+                    requested_budget
+                }
+                body.push(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${budget}}")
+            }
+        },
+        .None => (),
+    }
     if !context.tools.is_empty() {
         body.push(",\"tools\":[${anthropic_tools_json(context.tools)}]")
     }
@@ -125,7 +143,10 @@ priv fn anthropic_stop_reason(reason: str) -> StopReason {
 }
 
 pub fn parse_anthropic_messages_sse(model: Model, body: str) -> AssistantStream needs { std.sys.Clock } {
-    let events = sse_data_events(body)
+    parse_anthropic_messages_events(model, sse_data_events(body))
+}
+
+pub fn parse_anthropic_messages_events(model: Model, events: Vec<str>) -> AssistantStream needs { std.sys.Clock } {
     let acc = StreamAccumulator.new(model)
     acc.start()
 
@@ -270,7 +291,11 @@ pub fn stream_anthropic_messages(
 ) -> AssistantStream needs { Transport, Auth, std.sys.Clock } {
     let api_key = resolve_api_key(model, options)
     let request = build_anthropic_messages_request(model, context, options, api_key)
-    let response = match try Transport.send(request) {
+    let events: Vec<str> = Vec.new()
+    let response = match try Transport.stream_sse(request, |data: str| -> bool {
+        events.push(data.clone())
+        true
+    }) {
         .Ok(value) => value,
         .Err(error) => return error_stream(model, .Error, error.message),
     }
@@ -278,10 +303,10 @@ pub fn stream_anthropic_messages(
         let message = provider_error_message(response.status, response.body)
         return error_stream(model, .Error, move message)
     }
-    if sse_data_events(response.body).is_empty() {
+    if events.is_empty() {
         return error_stream(model, .Error, "provider returned no SSE events")
     }
-    parse_anthropic_messages_sse(model, response.body)
+    parse_anthropic_messages_events(model, events)
 }
 
 pub fn complete_anthropic_messages(

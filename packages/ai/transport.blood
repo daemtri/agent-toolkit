@@ -28,6 +28,35 @@ pub layer Transport.Faux(move responses: Vec<TransportResponse>): Transport, Tra
         response
     }
 
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError } {
+        let next = std.sync.Mutex.with<FauxTransportState, Option<TransportResponse>>(state, |mut st: FauxTransportState| -> Option<TransportResponse> {
+            st.requests.push(req.clone())
+            st.responses.try_remove(0)
+        })
+        let .Some(response) = next else {
+            fail PiError.new("faux transport has no remaining scripted responses")
+        }
+        if response.status < 200 || response.status >= 300 {
+            return response
+        }
+        let events = sse_data_events(response.body)
+        let i = 0u64
+        let go = true
+        while go && i < events.len() {
+            let data = events.get_cloned(i) ?? ""
+            if !on_data(data) {
+                go = false
+            } else {
+                i += 1
+            }
+        }
+        TransportResponse {
+            status: response.status,
+            headers: response.headers.clone(),
+            body: "",
+        }
+    }
+
     fn requests() -> Vec<TransportRequest> {
         std.sync.Mutex.with<FauxTransportState, Vec<TransportRequest>>(state, |mut st: FauxTransportState| -> Vec<TransportRequest> {
             st.requests.clone()

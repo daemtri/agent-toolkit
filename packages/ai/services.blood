@@ -2,8 +2,12 @@ namespace ai
 
 /// Synchronous transport boundary. `Transport.Faux` provides deterministic
 /// replies for tests; `Transport.Http` uses `pkg/http` for real requests.
-pub shareable service Transport {
+pub service Transport {
     fn send(req: TransportRequest) -> TransportResponse fails { PiError };
+    /// Incremental SSE: calls `on_data` for every SSE `data` payload as it
+    /// arrives; returning `false` stops reading. Non-2xx replies return the
+    /// response body without invoking `on_data`.
+    fn stream_sse(req: TransportRequest, on_data: (str) -> bool) -> TransportResponse fails { PiError };
 }
 
 /// Provider API key resolution. Phase 1 supports static keys and environment
@@ -22,4 +26,32 @@ pub service TransportProbe {
     fn requests() -> Vec<TransportRequest>;
     fn len() -> u64;
     fn clear();
+}
+
+/// Resolves a provider/model pair to a full `Model` (including custom base URL
+/// and tariff metadata) for the agent_core bridge.
+pub service ModelCatalog {
+    fn resolve(provider: str, id: str) -> Option<Model>;
+}
+
+pub layer ModelCatalog.Builtin: ModelCatalog {
+    fn resolve(provider: str, id: str) -> Option<Model> {
+        builtin_models().get_model(provider, id)
+    }
+}
+
+priv fn custom_catalog_new(move providers: Vec<Provider>) -> Models {
+    let models = create_models()
+    for provider in move providers {
+        models.add_provider(provider)
+    }
+    models
+}
+
+pub layer ModelCatalog.Custom(move providers: Vec<Provider>): ModelCatalog {
+    let catalog: Models = custom_catalog_new(move providers)
+
+    fn resolve(provider: str, id: str) -> Option<Model> {
+        catalog.get_model(provider, id)
+    }
 }

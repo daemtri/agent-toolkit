@@ -11,11 +11,15 @@ Included:
 
 - Unified `Model`, `Context`, `Message`, `Content`, `Tool`, `Usage`/`Cost`,
   `AssistantEvent` / `AssistantStream`
-- `Transport`, `Auth`, `FauxProvider` effects with replaceable layers
+- `Transport`, `Auth`, `FauxProvider`, `ModelCatalog` effects with replaceable layers
 - `Transport.Faux` + `TransportProbe` for deterministic tests
-- `Transport.Http` backed by Blood `pkg/http` (`http.Client`)
+- `Transport.Http(config)` backed by Blood `pkg/http`: buffered `send` plus incremental
+  `stream_sse` via `http.HttpStream`/`for_each_sse`
 - `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`)
+- `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` for custom base URLs
 - `FauxProvider.Echo` and `FauxProvider.Scripted`
+- Request mapping for `temperature`, `max_tokens`, headers/metadata, reasoning
+  effort/thinking budgets, and base64 image content
 - SSE parsing and protocol adapters:
   - `openai-completions`
   - `openai-responses`
@@ -51,9 +55,11 @@ provide {
 ```blood
 provide {
     http.Client.Host,
-    Transport.Http,
+    http.TlsNone, // use a real http.Tls layer for https
+    Transport.Http(http.StreamConfig.default()),
     Auth.Static([("openai", "sk-...")]),
     FauxProvider.Echo,
+    ModelCatalog.Builtin,
     std.sys.Clock.Fixed, // or leave Clock.Live for a real program
 } {
     let models = builtin_models()
@@ -66,6 +72,14 @@ provide {
     }
 }
 ```
+
+For cleartext local testing use
+`Transport.Http(http.StreamConfig { allow_http: true, allow_private_ips: true })`.
+`Transport.stream_sse` delivers SSE `data` payloads as they arrive; provider
+helpers currently collect those payloads and emit their parsed `AssistantEvent`
+sequence after the response finishes. A manual local HTTP/SSE smoke test was
+run against a Python SSE server (not kept in the automated suite because it
+needs an external process).
 
 Provider protocol is selected by `Model.api`:
 
@@ -91,6 +105,7 @@ provide {
     Transport.Faux(move responses),
     Auth.Static([("deepseek", "sk-ds")]),
     FauxProvider.Echo,
+    ModelCatalog.Builtin,
     PiModel,
     // ... agent_core layers
 } {

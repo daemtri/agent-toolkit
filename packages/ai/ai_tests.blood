@@ -344,6 +344,7 @@ test "pi model bridge drives agent_core with faux provider" {
         Auth.Empty,
         FauxProvider.Echo,
         PiModel,
+        ModelCatalog.Builtin,
         agent_core.AgentEvents.Record,
         agent_core.ContextPolicy.Default,
         agent_core.AgentHooks.Default,
@@ -396,6 +397,7 @@ test "pi model bridge maps openai completions chunks through agent_core Model se
         Auth.Empty,
         FauxProvider.Echo,
         PiModel,
+        ModelCatalog.Builtin,
         std.sys.Clock.Fixed,
     } {
         let req = agent_core.ModelRequest {
@@ -428,5 +430,72 @@ test "pi model bridge maps openai completions chunks through agent_core Model se
         agent_core.Model.close(turn)
         assert mut_deltas > 0
         assert mut_final_text == "Hello bridge"
+    }
+}
+
+test "faux transport stream_sse invokes callback and supports early stop" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("data: first\n\ndata: second\n\ndata: third\n\n"))
+    provide { Transport.Faux(move responses) } {
+        let req = TransportRequest.post("http://faux", Vec.new(), "{}")
+        let seen: Vec<str> = Vec.new()
+        let response = Transport.stream_sse(req, |data: str| -> bool {
+            seen.push(data.clone())
+            seen.len() < 2
+        })?
+        assert response.status == 200
+        assert seen.len() == 2
+        assert seen[0] == "first"
+        assert seen[1] == "second"
+    }
+}
+
+test "request builders include images and reasoning options" {
+    let content: Vec<Content> = Vec.new()
+    content.push(Content.Text { text: "describe" })
+    content.push(Content.Image { data: "YWJj", mime_type: "image/png" })
+    let context = Context.new()
+    context.messages.push(Message.User(UserMessage { content, timestamp_ms: 0 }))
+    let options = StreamOptions.default()
+    options.reasoning = .Some(.High)
+    options.thinking_budget = .Some(1500)
+
+    let completions_model = t_model("deepseek", "deepseek-chat", .OpenAiCompletions)
+    let completions_req = build_openai_completions_request(completions_model, context, options, .None)
+    assert completions_req.body.contains("image_url")
+    assert completions_req.body.contains("data:image/png;base64,YWJj")
+    assert completions_req.body.contains("\"reasoning_effort\":\"high\"")
+
+    let responses_model = t_model("openai", "gpt-4o-mini", .OpenAiResponses)
+    let responses_req = build_openai_responses_request(responses_model, context, options, .None)
+    assert responses_req.body.contains("input_image")
+    assert responses_req.body.contains("data:image/png;base64,YWJj")
+    assert responses_req.body.contains("\"reasoning\":{\"effort\":\"high\"}")
+
+    let anthropic_model = t_model("anthropic", "claude-sonnet-4-6", .AnthropicMessages)
+    anthropic_model.max_tokens = 4096
+    let anthropic_req = build_anthropic_messages_request(anthropic_model, context, options, .None)
+    assert anthropic_req.body.contains("\"type\":\"image\"")
+    assert anthropic_req.body.contains("\"media_type\":\"image/png\"")
+    assert anthropic_req.body.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1500}")
+}
+
+test "custom model catalog exposes base url and model metadata" {
+    let models: Vec<Model> = Vec.new()
+    let local = Model.new("custom", "local-chat", .OpenAiCompletions)
+    local.base_url = "http://127.0.0.1:9999/v1"
+    local.max_tokens = 2048
+    models.push(local)
+    let providers: Vec<Provider> = Vec.new()
+    providers.push(Provider.new("custom", move models))
+    provide { ModelCatalog.Custom(move providers) } {
+        match ModelCatalog.resolve("custom", "local-chat") {
+            .Some(model) => {
+                assert model.base_url == "http://127.0.0.1:9999/v1"
+                assert model.max_tokens == 2048
+            },
+            .None => fail PiError.new("missing custom model"),
+        }
+        assert ModelCatalog.resolve("custom", "missing") is .None
     }
 }

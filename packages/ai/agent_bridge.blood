@@ -17,9 +17,8 @@ priv fn bridge_api(spec: agent_core.ModelSpec) -> Api {
     }
 }
 
-priv fn bridge_model(spec: agent_core.ModelSpec, thinking_level: agent_core.ThinkingLevel) -> Model {
-    let catalog = builtin_models()
-    match catalog.get_model(spec.provider, spec.id) {
+priv fn bridge_model(spec: agent_core.ModelSpec, thinking_level: agent_core.ThinkingLevel) -> Model needs { ModelCatalog } {
+    match ModelCatalog.resolve(spec.provider, spec.id) {
         .Some(model) => model,
         .None => {
             let model = Model.new(spec.provider.clone(), spec.id.clone(), bridge_api(spec))
@@ -156,6 +155,8 @@ priv fn bridge_options(req: agent_core.ModelRequest) -> StreamOptions {
     options.headers = req.options.headers.clone()
     options.metadata_json = req.options.metadata_json.clone()
     options.session_id = req.session_id.clone()
+    options.cache_retention = req.options.cache_retention.clone()
+    options.thinking_budget = req.options.thinking_budget
     if req.thinking_level != .Off {
         options.reasoning = .Some(switch_thinking(req.thinking_level))
     }
@@ -302,7 +303,7 @@ priv fn bridge_state_new() -> std.sync.Mutex<BridgeState> {
 
 /// Adapter exposing `ai` models as the `agent_core.Model` effect.
 /// Provide `ai.Transport.*`, `ai.Auth.*`, `ai.FauxProvider.*` and this layer.
-pub layer PiModel: agent_core.Model needs { Transport, Auth, FauxProvider, std.sys.Clock } {
+pub layer PiModel: agent_core.Model needs { Transport, Auth, FauxProvider, ModelCatalog, std.sys.Clock } {
     let state: std.sync.Mutex<BridgeState> = bridge_state_new()
 
     fn open(req: agent_core.ModelRequest) -> agent_core.ModelTurn fails { agent_core.AgentError } {
