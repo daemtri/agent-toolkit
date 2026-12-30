@@ -644,3 +644,62 @@ test "auth env fallback prefers inner auth then reads environment" {
         assert Auth.api_key("unknown") is .None
     }
 }
+test "oauth pkce challenge matches rfc7636 vector" {
+    let challenge = code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "oauth prepare builds pkce authorization url" {
+    let config = OAuthConfig.new("client-1", "https://auth.example/authorize", "https://auth.example/token", "http://127.0.0.1/callback")
+    config.scopes.push("read")
+    config.scopes.push("write")
+    provide { std.sys.Random.Fixed } {
+        let request = prepare_oauth(config)?
+        assert request.pkce.verifier.len() == 43
+        assert request.pkce.challenge.len() == 43
+        assert request.state.len() == 22
+        assert request.authorize_url.contains("response_type=code")
+        assert request.authorize_url.contains("client_id=client-1")
+        assert request.authorize_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback")
+        assert request.authorize_url.contains("code_challenge_method=S256")
+        assert request.authorize_url.contains("scope=read%20write")
+        assert code_challenge(request.pkce.verifier) == request.pkce.challenge
+    }
+}
+
+test "oauth token exchange sends form and parses response" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-1\"}"))
+    let config = OAuthConfig.new("client-1", "https://auth.example/authorize", "https://auth.example/token", "http://127.0.0.1/callback")
+    provide { Transport.Faux(move responses) } {
+        let token = exchange_oauth_code(config, "code-1", "verifier-1")?
+        assert token.access_token == "at-1"
+        assert token.token_type == "Bearer"
+        assert token.expires_in_seconds is .Some(3600)
+        assert (token.refresh_token ?? "") == "rt-1"
+        let requests = TransportProbe.requests()
+        assert requests[0].url == "https://auth.example/token"
+        assert requests[0].body.contains("grant_type=authorization_code")
+        assert requests[0].body.contains("code=code-1")
+        assert requests[0].body.contains("code_verifier=verifier-1")
+        assert header_value(requests[0].headers.clone(), "Content-Type") is .Some("application/x-www-form-urlencoded")
+    }
+}
+
+test "oauth refresh keeps prior refresh token when response omits it" {
+    let responses: Vec<TransportResponse> = Vec.new()
+    responses.push(TransportResponse.ok("{\"access_token\":\"at-2\",\"token_type\":\"Bearer\",\"expires_in\":7200}"))
+    let config = OAuthConfig.new("client-1", "https://auth.example/authorize", "https://auth.example/token", "http://127.0.0.1/callback")
+    provide { Transport.Faux(move responses) } {
+        let token = refresh_oauth_token(config, "rt-old")?
+        assert token.access_token == "at-2"
+        assert (token.refresh_token ?? "") == "rt-old"
+        let credential = credential_from_oauth("openai", token, 1000)
+        assert credential.provider == "openai"
+        assert credential.secret == "at-2"
+        match credential.expires_at_ms {
+            .Some(expires) => assert expires == 1000 + 7200 * 1000,
+            .None => fail AiError.new("missing credential expiry"),
+        }
+    }
+}

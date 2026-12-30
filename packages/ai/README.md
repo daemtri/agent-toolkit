@@ -18,6 +18,10 @@ Included:
 - `Auth.Empty`, `Auth.Static`, `Auth.Env` (`std.sys.Env`), `Auth.Store` (via
   `CredentialStore`), and `Auth.EnvFallback` wrapping layer
 - `CredentialStore.Memory` with expiring/non-expiring `Credential`s
+- OAuth PKCE helpers: `prepare_oauth`, `build_authorize_url`,
+  `code_challenge`, `exchange_oauth_code`, `refresh_oauth_token`, and
+  `credential_from_oauth` (authorization-code flow; browser/device-code UX is
+  handled by the host app)
 - `ModelCatalog.Builtin` / `ModelCatalog.Custom(providers)` for custom base URLs
 - `FauxProvider.Echo` and `FauxProvider.Scripted`
 - Request mapping for `temperature`, `max_tokens`, headers/metadata, reasoning

@@ -1,0 +1,214 @@
+namespace ai
+
+pub struct OAuthConfig {
+    pub client_id: str,
+    pub client_secret: Option<str>,
+    pub authorize_url: str,
+    pub token_url: str,
+    pub redirect_uri: str,
+    pub scopes: Vec<str>,
+}
+
+pub fn OAuthConfig.new(
+    move client_id: str,
+    move authorize_url: str,
+    move token_url: str,
+    move redirect_uri: str,
+) -> OAuthConfig {
+    OAuthConfig {
+        client_id,
+        client_secret: .None,
+        authorize_url,
+        token_url,
+        redirect_uri,
+        scopes: Vec.new(),
+    }
+}
+
+pub struct PkcePair {
+    pub verifier: str,
+    pub challenge: str,
+}
+
+pub struct OAuthRequest {
+    pub state: str,
+    pub pkce: PkcePair,
+    pub authorize_url: str,
+}
+
+pub struct OAuthToken {
+    pub access_token: str,
+    pub token_type: str,
+    pub expires_in_seconds: Option<u64>,
+    pub refresh_token: Option<str>,
+    pub id_token: Option<str>,
+    pub scope: Option<str>,
+}
+
+priv fn oauth_b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn code_challenge(verifier: str) -> str {
+    let bytes = std.bytes.of_str(verifier)
+    let digest = std.crypto.sha256(bytes.view_of())
+    oauth_b64url(digest)
+}
+
+pub fn prepare_oauth(config: OAuthConfig) -> OAuthRequest needs { std.sys.Random } fails { AiError } {
+    let verifier_bytes = match try std.sys.Random.bytes(32) {
+        .Ok(value) => value,
+        .Err(_) => fail AiError.new("random source unavailable for PKCE verifier"),
+    }
+    let state_bytes = match try std.sys.Random.bytes(16) {
+        .Ok(value) => value,
+        .Err(_) => fail AiError.new("random source unavailable for OAuth state"),
+    }
+    let verifier = oauth_b64url(verifier_bytes.view_of())
+    let state = oauth_b64url(state_bytes.view_of())
+    let pkce = PkcePair { verifier: verifier.clone(), challenge: code_challenge(verifier) }
+    let url = build_authorize_url(config, state.clone(), pkce)
+    OAuthRequest { state, pkce, authorize_url: url }
+}
+
+priv fn oauth_form_value(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Form)
+    out
+}
+
+priv fn oauth_query_value(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+pub fn build_authorize_url(config: OAuthConfig, state: str, pkce: PkcePair) -> str {
+    let params: Vec<(str, str)> = Vec.new()
+    params.push(("response_type", "code"))
+    params.push(("client_id", config.client_id.clone()))
+    params.push(("redirect_uri", config.redirect_uri.clone()))
+    params.push(("state", state.clone()))
+    params.push(("code_challenge", pkce.challenge.clone()))
+    params.push(("code_challenge_method", "S256"))
+    if !config.scopes.is_empty() {
+        params.push(("scope", std.text.join(config.scopes.clone(), " ")))
+    }
+    let url = config.authorize_url.clone()
+    let separator = if url.contains("?") { "&" } else { "?" }
+    let first = true
+    for pair in params {
+        if first {
+            url.push(separator)
+        } else {
+            url.push("&")
+        }
+        url.push(pair.0)
+        url.push("=")
+        url.push(oauth_query_value(pair.1))
+        first = false
+    }
+    url
+}
+
+priv fn oauth_token_error(status: u16, body: str) -> AiError {
+    match json_parse(body) {
+        .Some(value) => {
+            let description = json_field_str(value, "error_description") ?? ""
+            if !description.is_empty() {
+                return AiError.http(status, description)
+            }
+            let error = json_field_str(value, "error") ?? ""
+            if !error.is_empty() {
+                return AiError.http(status, error)
+            }
+        },
+        .None => (),
+    }
+    AiError.http(status, "OAuth token endpoint returned HTTP ${status}")
+}
+
+priv fn parse_oauth_token(status: u16, body: str) -> OAuthToken fails { AiError } {
+    if status < 200 || status >= 300 {
+        fail oauth_token_error(status, body)
+    }
+    let .Some(value) = json_parse(body) else {
+        fail AiError.http(status, "OAuth token response is not valid JSON")
+    }
+    let access_token = json_field_str(value, "access_token") ?? ""
+    if access_token.is_empty() {
+        fail oauth_token_error(status, body)
+    }
+    let expires = json_field_u64(value, "expires_in")
+    OAuthToken {
+        access_token,
+        token_type: json_field_str(value, "token_type") ?? "Bearer",
+        expires_in_seconds: expires,
+        refresh_token: json_field_str(value, "refresh_token"),
+        id_token: json_field_str(value, "id_token"),
+        scope: json_field_str(value, "scope"),
+    }
+}
+
+priv fn oauth_common_form(config: OAuthConfig) -> str {
+    let body = ""
+    body.push("client_id=")
+    body.push(oauth_form_value(config.client_id))
+    match config.client_secret {
+        .Some(secret) => {
+            body.push("&client_secret=")
+            body.push(oauth_form_value(secret))
+        },
+        .None => (),
+    }
+    body
+}
+
+pub fn exchange_oauth_code(
+    config: OAuthConfig,
+    code: str,
+    verifier: str,
+) -> OAuthToken needs { Transport } fails { AiError } {
+    let body = oauth_common_form(config)
+    body.push("&grant_type=authorization_code&code=")
+    body.push(oauth_form_value(code))
+    body.push("&redirect_uri=")
+    body.push(oauth_form_value(config.redirect_uri))
+    body.push("&code_verifier=")
+    body.push(oauth_form_value(verifier))
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(("Accept", "application/json"))
+    let request = TransportRequest.post(config.token_url.clone(), move headers, move body)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+    parse_oauth_token(response.status, response.body)?
+}
+
+pub fn refresh_oauth_token(config: OAuthConfig, refresh_token: str) -> OAuthToken needs { Transport } fails { AiError } {
+    let body = oauth_common_form(config)
+    body.push("&grant_type=refresh_token&refresh_token=")
+    body.push(oauth_form_value(refresh_token))
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(("Accept", "application/json"))
+    let request = TransportRequest.post(config.token_url.clone(), move headers, move body)
+    let response = match try Transport.send(request) {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+    let token = parse_oauth_token(response.status, response.body)?
+    if token.refresh_token is .None {
+        token.refresh_token = .Some(refresh_token.clone())
+    }
+    token
+}
+
+pub fn credential_from_oauth(provider: str, token: OAuthToken, now_ms: u64) -> Credential {
+    match token.expires_in_seconds {
+        .Some(seconds) => Credential.expiring(provider.clone(), token.access_token.clone(), now_ms + seconds * 1000),
+        .None => Credential.new(provider.clone(), token.access_token.clone()),
+    }
+}
