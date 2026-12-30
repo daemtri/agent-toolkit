@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 pub layer FauxProvider.Echo: FauxProvider needs { std.sys.Clock } {
     fn respond(model: Model, context: Context) -> AssistantMessage {

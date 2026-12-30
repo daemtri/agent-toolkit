@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 priv fn bridge_api(spec: agent_core.ModelSpec) -> Api {
     match spec.api {
@@ -300,8 +300,8 @@ priv fn bridge_state_new() -> std.sync.Mutex<BridgeState> {
     std.sync.Mutex.new(BridgeState { streams: Map.new(), next_id: 0 })
 }
 
-/// Adapter exposing `pi_ai` models as the `agent_core.Model` effect.
-/// Provide `pi_ai.Transport.*`, `pi_ai.Auth.*`, `pi_ai.FauxProvider.*` and this layer.
+/// Adapter exposing `ai` models as the `agent_core.Model` effect.
+/// Provide `ai.Transport.*`, `ai.Auth.*`, `ai.FauxProvider.*` and this layer.
 pub layer PiModel: agent_core.Model needs { Transport, Auth, FauxProvider, std.sys.Clock } {
     let state: std.sync.Mutex<BridgeState> = bridge_state_new()
 

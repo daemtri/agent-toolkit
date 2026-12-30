@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000

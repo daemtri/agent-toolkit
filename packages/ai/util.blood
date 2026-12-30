@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 pub fn join_url(base: str, path: str) -> str {
     let out = base.trim()

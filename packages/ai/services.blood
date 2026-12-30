@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 /// Synchronous transport boundary. `Transport.Faux` provides deterministic
 /// replies for tests; `Transport.Http` uses `pkg/http` for real requests.

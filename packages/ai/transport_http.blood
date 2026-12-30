@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 /// Real HTTP transport backed by `pkg/http`'s buffered `http.Client`.
 /// Certificate validation/TLS in `pkg/http` is pre-alpha; applications that do

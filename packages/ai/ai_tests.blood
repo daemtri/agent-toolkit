@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 priv fn t_model(provider: str, id: str, api: Api) -> Model {
     let model = Model.new(provider, id, api)

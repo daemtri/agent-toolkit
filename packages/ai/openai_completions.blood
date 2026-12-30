@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 priv fn oai_messages_json(context: Context) -> str {
     let items: Vec<str> = Vec.new()

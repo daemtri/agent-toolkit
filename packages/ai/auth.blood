@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 pub layer Auth.Empty: Auth {
     fn api_key(_provider: str) -> Option<str> { .None }

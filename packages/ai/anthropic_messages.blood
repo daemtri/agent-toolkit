@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 priv fn anthropic_system_text(context: Context) -> str {
     let parts: Vec<str> = Vec.new()

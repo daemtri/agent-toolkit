@@ -1,5 +1,5 @@
 Package {
-    name: "pi_ai"
+    name: "ai"
     version: "0.1.0"
     deps: [
         Dep { name: "agent_core" }

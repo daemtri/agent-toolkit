@@ -1,7 +1,7 @@
 # pi-ai Phase 1 设计（Blood 原生）
 
 日期：2026-12-30
-范围：参考 `packages/ai`，实现 Blood 原生 `pi_ai` 核心，不照搬 TypeScript。
+范围：参考 `packages/ai`，实现 Blood 原生 `ai` 核心，不照搬 TypeScript。
 
 ## 目标
 
@@ -49,5 +49,5 @@ packages/pi-ai/
   失败产生 `Error` 事件与 `stop_reason = .Error` 的最终消息，不向 `agent_core` 抛异常
 - 请求使用 `std.json`/手工 JSON 序列化工具构造；响应使用 `std.json.Cursor`/`std.json.Value` 解析
 - `Models` 持有 provider 列表，`stream_simple(model, context, options)` 按 `Api` 枚举分发
-- `agent_core` 适配层把 `ModelRequest`/`ModelChunk` 与 `pi_ai` 的类型互转；
+- `agent_core` 适配层把 `ModelRequest`/`ModelChunk` 与 `ai` 的类型互转；
   通过 `agent_core.Model` 服务提供 `Stream` 拉动语义（将 pi-ai 事件序列增量返回）

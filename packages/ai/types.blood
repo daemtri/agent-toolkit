@@ -1,4 +1,4 @@
-namespace pi_ai
+namespace ai
 
 pub struct PiError {
     pub message: str,

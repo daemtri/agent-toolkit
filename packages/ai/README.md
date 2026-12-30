@@ -1,4 +1,4 @@
-# pi_ai
+# ai
 
 Blood-native Phase 1 of `@earendil-works/pi-ai`: unified model/message/tool
 protocol, streaming event construction, provider registry, deterministic Faux
@@ -22,7 +22,7 @@ Included:
   - `anthropic-messages`
 - `Models` registry with `openai`, `anthropic`, `deepseek`, `openrouter`, `faux`
   provider catalogs and `stream_simple` / `complete_simple`
-- `agent_core` adapter layer `pi_ai.PiModel` implementing
+- `agent_core` adapter layer `ai.PiModel` implementing
   `agent_core.Model` (with tool calls, thinking, usage, and streaming deltas)
 
 Not included yet (later phases): OAuth/credential store, Google/Vertex/Azure,
@@ -78,13 +78,13 @@ Provider protocol is selected by `Model.api`:
 All provider functions encode transport/HTTP/protocol failures as an
 `AssistantStream` whose final `AssistantMessage` has `stop_reason == .Error`
 and `error_message` set; `complete_simple` returns that final message.
-`pi_ai.PiModel` converts those into `agent_core` error assistant messages, so
+`ai.PiModel` converts those into `agent_core` error assistant messages, so
 `agent_core.Agent` sees normal error turns.
 
 ## Agent integration
 
-Provide `pi_ai.PiModel` alongside a `pi_ai.Transport`, `pi_ai.Auth`, and
-`pi_ai.FauxProvider` layer:
+Provide `ai.PiModel` alongside a `ai.Transport`, `ai.Auth`, and
+`ai.FauxProvider` layer:
 
 ```blood
 provide {
