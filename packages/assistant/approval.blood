@@ -1,0 +1,603 @@
+namespace assistant
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+@derive(Show)
+pub struct ApprovalRecord {
+    pub id: str,
+    pub agent_id: u64,
+    pub session_id: Option<str>,
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub arguments_json: str,
+    pub reason: str,
+    pub status: ApprovalStatus,
+    pub requested_at_ms: u64,
+    pub decided_at_ms: Option<u64>,
+    pub decided_by: Option<str>,
+    pub decision_note: Option<str>,
+}
+
+pub fn approval_status_name(status: ApprovalStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Approved => "approved",
+        .Denied => "denied",
+        .Expired => "expired",
+    }
+}
+
+pub fn approval_status_from_name(name: str) -> Option<ApprovalStatus> {
+    match name {
+        "pending" => Option.Some(.Pending),
+        "approved" => Option.Some(.Approved),
+        "denied" => Option.Some(.Denied),
+        "expired" => Option.Some(.Expired),
+        _ => Option.None,
+    }
+}
+
+pub fn approval_request_from_record(record: ApprovalRecord) -> agent_core.ApprovalRequest {
+    agent_core.ApprovalRequest.new(
+        record.id.clone(),
+        record.agent_id,
+        record.session_id.clone(),
+        record.tool_call_id.clone(),
+        record.tool_name.clone(),
+        record.arguments_json.clone(),
+        record.reason.clone(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Approval record JSON codecs (persisted with sessions).
+// ---------------------------------------------------------------------------
+
+priv fn a_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn a_object(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+priv fn a_array(parts: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(parts, ","))
+    out.push("]")
+    out
+}
+
+priv fn a_field_str(key: str, value: str) -> str {
+    let out = a_quote(key)
+    out.push(":")
+    out.push(a_quote(value))
+    out
+}
+
+priv fn a_field_raw(key: str, raw: str) -> str {
+    let out = a_quote(key)
+    out.push(":")
+    out.push(raw)
+    out
+}
+
+priv fn a_field_u64(key: str, value: u64) -> str {
+    a_field_raw(key, "${value}")
+}
+
+priv fn a_field_opt_str(key: str, value: Option<str>) -> str {
+    match value {
+        .Some(text) => a_field_str(key, text),
+        .None => a_field_raw(key, "null"),
+    }
+}
+
+priv fn a_field_opt_u64(key: str, value: Option<u64>) -> str {
+    match value {
+        .Some(n) => a_field_u64(key, n),
+        .None => a_field_raw(key, "null"),
+    }
+}
+
+pub fn approval_record_to_json(record: ApprovalRecord) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a_field_str("id", record.id))
+    parts.push(a_field_u64("agent_id", record.agent_id))
+    parts.push(a_field_opt_str("session_id", record.session_id))
+    parts.push(a_field_str("tool_call_id", record.tool_call_id))
+    parts.push(a_field_str("tool_name", record.tool_name))
+    parts.push(a_field_str("arguments_json", record.arguments_json))
+    parts.push(a_field_str("reason", record.reason))
+    parts.push(a_field_str("status", approval_status_name(record.status)))
+    parts.push(a_field_u64("requested_at_ms", record.requested_at_ms))
+    parts.push(a_field_opt_u64("decided_at_ms", record.decided_at_ms))
+    parts.push(a_field_opt_str("decided_by", record.decided_by))
+    parts.push(a_field_opt_str("decision_note", record.decision_note))
+    a_object(parts)
+}
+
+priv fn a_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(field) => Option.Some(field.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn a_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn a_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => Option.None,
+    }
+}
+
+pub fn approval_record_from_value(value: std.json.Value) -> Option<ApprovalRecord> {
+    let id = a_str(value, "id") ?? ""
+    if id.is_empty() {
+        return Option.None
+    }
+    let .Some(status) = approval_status_from_name(a_str(value, "status") ?? "") else {
+        return Option.None
+    }
+    Option.Some(ApprovalRecord {
+        id,
+        agent_id: a_u64(value, "agent_id") ?? 0,
+        session_id: a_str(value, "session_id"),
+        tool_call_id: a_str(value, "tool_call_id") ?? "",
+        tool_name: a_str(value, "tool_name") ?? "",
+        arguments_json: a_str(value, "arguments_json") ?? "",
+        reason: a_str(value, "reason") ?? "",
+        status,
+        requested_at_ms: a_u64(value, "requested_at_ms") ?? 0,
+        decided_at_ms: a_u64(value, "decided_at_ms"),
+        decided_by: a_str(value, "decided_by"),
+        decision_note: a_str(value, "decision_note"),
+    })
+}
+
+pub fn approval_record_from_json(text: str) -> Option<ApprovalRecord> {
+    let .Some(root) = json_parse_value(text) else { return Option.None }
+    approval_record_from_value(root)
+}
+
+pub fn encode_approval_records(records: Vec<ApprovalRecord>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for record in records {
+        parts.push(approval_record_to_json(record))
+    }
+    a_array(parts)
+}
+
+pub fn decode_approval_records(value: std.json.Value) -> Option<Vec<ApprovalRecord>> {
+    if !value.is_array() {
+        return Option.None
+    }
+    let out: Vec<ApprovalRecord> = Vec.new()
+    let i = 0u64
+    let len = value.len()
+    while i < len {
+        match value.at_view(i) {
+            .Some(item) => {
+                match approval_record_from_value(item.to_owned()) {
+                    .Some(record) => out.push(record),
+                    .None => return Option.None,
+                }
+            },
+            .None => return Option.None,
+        }
+        i += 1
+    }
+    Option.Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// ApprovalStore effect and in-memory layer (mirrors records into sessions).
+// ---------------------------------------------------------------------------
+
+pub shareable service ApprovalStore {
+    fn submit(request: agent_core.ApprovalRequest, requested_at_ms: u64) -> ApprovalRecord;
+    fn get(id: str) -> Option<ApprovalRecord>;
+    fn find_for_call(agent_id: u64, tool_call_id: str) -> Option<ApprovalRecord>;
+    fn list() -> Vec<ApprovalRecord>;
+    fn list_pending() -> Vec<ApprovalRecord>;
+    fn list_for_session(session_id: str) -> Vec<ApprovalRecord>;
+    fn decide(id: str, decision: ApprovalDecision, actor: str, note: str, decided_at_ms: u64) -> bool;
+    fn expire(id: str, decided_at_ms: u64) -> bool;
+    fn clear();
+}
+
+priv fn approval_store_state_new() -> std.sync.Mutex<Vec<ApprovalRecord>> {
+    std.sync.Mutex.new(Vec.new())
+}
+
+priv fn approval_sync_to_session(record: ApprovalRecord) needs { SessionStore } {
+    let .Some(session_id) = record.session_id.clone() else { return }
+    let .Some(session) = SessionStore.load_session(session_id) else { return }
+    let found = false
+    let i = 0u64
+    while i < session.approvals.len() {
+        if session.approvals[i].id == record.id {
+            session.approvals[i] = record.clone()
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        session.approvals.push(record.clone())
+    }
+    SessionStore.save_session(session)
+}
+
+pub layer ApprovalStore.Memory: ApprovalStore needs { SessionStore } {
+    let state: std.sync.Mutex<Vec<ApprovalRecord>> = approval_store_state_new()
+
+    fn submit(request: agent_core.ApprovalRequest, requested_at_ms: u64) -> ApprovalRecord {
+        let record = std.sync.Mutex.with<Vec<ApprovalRecord>, ApprovalRecord>(state, |mut records: Vec<ApprovalRecord>| -> ApprovalRecord {
+            let i = 0u64
+            while i < records.len() {
+                if records[i].agent_id == request.agent_id && records[i].tool_call_id == request.tool_call_id {
+                    return records[i].clone()
+                }
+                i += 1
+            }
+            let created = ApprovalRecord {
+                id: request.id.clone(),
+                agent_id: request.agent_id,
+                session_id: request.session_id.clone(),
+                tool_call_id: request.tool_call_id.clone(),
+                tool_name: request.tool_name.clone(),
+                arguments_json: request.arguments_json.clone(),
+                reason: request.reason.clone(),
+                status: .Pending,
+                requested_at_ms,
+                decided_at_ms: .None,
+                decided_by: .None,
+                decision_note: .None,
+            }
+            records.push(created.clone())
+            created
+        })
+        approval_sync_to_session(record.clone())
+        record
+    }
+
+    fn get(id: str) -> Option<ApprovalRecord> {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, Option<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Option<ApprovalRecord> {
+            let i = 0u64
+            while i < records.len() {
+                if records[i].id == id {
+                    return .Some(records[i].clone())
+                }
+                i += 1
+            }
+            .None
+        })
+    }
+
+    fn find_for_call(agent_id: u64, tool_call_id: str) -> Option<ApprovalRecord> {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, Option<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Option<ApprovalRecord> {
+            let i = 0u64
+            while i < records.len() {
+                if records[i].agent_id == agent_id && records[i].tool_call_id == tool_call_id {
+                    return .Some(records[i].clone())
+                }
+                i += 1
+            }
+            .None
+        })
+    }
+
+    fn list() -> Vec<ApprovalRecord> {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, Vec<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Vec<ApprovalRecord> {
+            records.clone()
+        })
+    }
+
+    fn list_pending() -> Vec<ApprovalRecord> {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, Vec<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Vec<ApprovalRecord> {
+            let out: Vec<ApprovalRecord> = Vec.new()
+            let i = 0u64
+            while i < records.len() {
+                if records[i].status is .Pending {
+                    out.push(records[i].clone())
+                }
+                i += 1
+            }
+            out
+        })
+    }
+
+    fn list_for_session(session_id: str) -> Vec<ApprovalRecord> {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, Vec<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Vec<ApprovalRecord> {
+            let out: Vec<ApprovalRecord> = Vec.new()
+            let i = 0u64
+            while i < records.len() {
+                if records[i].session_id is .Some(sid) && sid == session_id {
+                    out.push(records[i].clone())
+                }
+                i += 1
+            }
+            out
+        })
+    }
+
+    fn decide(id: str, decision: ApprovalDecision, actor: str, note: str, decided_at_ms: u64) -> bool {
+        let updated = std.sync.Mutex.with<Vec<ApprovalRecord>, Option<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Option<ApprovalRecord> {
+            let i = 0u64
+            while i < records.len() {
+                if records[i].id == id {
+                    if !(records[i].status is .Pending) {
+                        return .None
+                    }
+                    let next = records[i].clone()
+                    next.status = match decision {
+                        .Approve => .Approved,
+                        .Deny => .Denied,
+                    }
+                    next.decided_at_ms = .Some(decided_at_ms)
+                    next.decided_by = .Some(actor.clone())
+                    next.decision_note = .Some(note.clone())
+                    records[i] = next.clone()
+                    return .Some(next)
+                }
+                i += 1
+            }
+            .None
+        })
+        match updated {
+            .Some(record) => {
+                approval_sync_to_session(record)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn expire(id: str, decided_at_ms: u64) -> bool {
+        let updated = std.sync.Mutex.with<Vec<ApprovalRecord>, Option<ApprovalRecord>>(state, |mut records: Vec<ApprovalRecord>| -> Option<ApprovalRecord> {
+            let i = 0u64
+            while i < records.len() {
+                if records[i].id == id {
+                    if !(records[i].status is .Pending) {
+                        return .None
+                    }
+                    let next = records[i].clone()
+                    next.status = .Expired
+                    next.decided_at_ms = .Some(decided_at_ms)
+                    records[i] = next.clone()
+                    return .Some(next)
+                }
+                i += 1
+            }
+            .None
+        })
+        match updated {
+            .Some(record) => {
+                approval_sync_to_session(record)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn clear() {
+        std.sync.Mutex.with<Vec<ApprovalRecord>, ()>(state, |mut records: Vec<ApprovalRecord>| {
+            records.clear()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ApprovalGate hook layer.
+// ---------------------------------------------------------------------------
+
+priv fn approval_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn approval_requires(tools: Vec<str>, tool_name: str) -> bool {
+    let i = 0u64
+    while i < tools.len() {
+        if tools[i] == tool_name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn approval_audit(
+    move actor: str,
+    session_id: Option<str>,
+    move tool_name: str,
+    move action: str,
+    allowed: bool,
+    move detail: str,
+    timestamp_ms: u64,
+) needs { AuditLog } {
+    let session_text = ""
+    match session_id {
+        .Some(value) => session_text.push(value.clone()),
+        .None => (),
+    }
+    let event = AuditEvent.new(actor, session_text, tool_name, action, allowed)
+    event.detail = detail
+    event.timestamp_ms = timestamp_ms
+    AuditLog.record(event)
+}
+
+/// Wraps another `agent_core.AgentHooks` layer and pauses calls to configured
+/// tools until `ApprovalStore` has an approved decision for the tool call.
+pub layer ApprovalGate(move tools: Vec<str>): agent_core.AgentHooks
+needs { agent_core.AgentHooks, ApprovalStore, AuditLog, std.sys.Clock } {
+    fn before_tool_call(
+        assistant_message: agent_core.AssistantMessage,
+        tool_call: agent_core.ToolCall,
+        args: std.json.Value,
+        context: agent_core.AgentContext,
+    ) -> Option<agent_core.BeforeToolCallDecision> fails { agent_core.AgentError } {
+        let inner = agent_core.AgentHooks.before_tool_call(
+            assistant_message,
+            tool_call.clone(),
+            args,
+            context,
+        )?
+        match inner.clone() {
+            .Some(decision) => {
+                if decision.approval_request is .Some(_) || decision.block {
+                    return .Some(decision)
+                }
+            },
+            .None => (),
+        }
+        if !approval_requires(tools, tool_call.name) {
+            return inner
+        }
+        let now = approval_now_ms()
+        match ApprovalStore.find_for_call(context.agent_id, tool_call.id) {
+            .Some(record) => {
+                match record.status {
+                    .Approved => {
+                        let actor = record.decided_by.clone() ?? "system"
+                        let note = record.decision_note.clone() ?? ""
+                        approval_audit(
+                            actor,
+                            record.session_id.clone(),
+                            record.tool_name.clone(),
+                            "approval_approved",
+                            true,
+                            note,
+                            now,
+                        )
+                        Option.None
+                    },
+                    .Denied => {
+                        let actor = record.decided_by.clone() ?? "system"
+                        let note = record.decision_note.clone() ?? ""
+                        approval_audit(
+                            actor,
+                            record.session_id.clone(),
+                            record.tool_name.clone(),
+                            "approval_denied",
+                            false,
+                            note,
+                            now,
+                        )
+                        Option.Some(agent_core.BeforeToolCallDecision.block("Tool approval was denied", false))
+                    },
+                    .Expired => {
+                        approval_audit(
+                            "system",
+                            record.session_id.clone(),
+                            record.tool_name.clone(),
+                            "approval_expired",
+                            false,
+                            "approval expired",
+                            now,
+                        )
+                        Option.Some(agent_core.BeforeToolCallDecision.block("Tool approval expired", false))
+                    },
+                    .Pending => {
+                        Option.Some(agent_core.BeforeToolCallDecision.approval(approval_request_from_record(record)))
+                    },
+                }
+            },
+            .None => {
+                let request_id = "approval:${context.agent_id}:${tool_call.id}"
+                let reason = "Tool ${tool_call.name} requires approval"
+                let request = agent_core.ApprovalRequest.new(
+                    request_id,
+                    context.agent_id,
+                    context.session_id.clone(),
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    tool_call.arguments_json.clone(),
+                    reason.clone(),
+                )
+                let record = ApprovalStore.submit(request.clone(), now)
+                approval_audit(
+                    "system",
+                    record.session_id.clone(),
+                    record.tool_name.clone(),
+                    "approval_requested",
+                    false,
+                    reason,
+                    now,
+                )
+                Option.Some(agent_core.BeforeToolCallDecision.approval(approval_request_from_record(record)))
+            },
+        }
+    }
+
+    fn after_tool_call(
+        assistant_message: agent_core.AssistantMessage,
+        tool_call: agent_core.ToolCall,
+        args: std.json.Value,
+        result: agent_core.ToolResult,
+        is_error: bool,
+        duration_ms: Option<u64>,
+        context: agent_core.AgentContext,
+    ) -> Option<agent_core.AfterToolCallOverride> fails { agent_core.AgentError } {
+        agent_core.AgentHooks.after_tool_call(
+            assistant_message,
+            tool_call,
+            args,
+            result,
+            is_error,
+            duration_ms,
+            context,
+        )?
+    }
+
+    fn missing_tool_error(call: agent_core.ToolCall) -> Option<str> {
+        agent_core.AgentHooks.missing_tool_error(call)
+    }
+
+    fn finish_turn(
+        message: agent_core.AssistantMessage,
+        tool_results: Vec<agent_core.ToolResultMessage>,
+        context: agent_core.AgentContext,
+        new_messages: Vec<agent_core.AgentMessage>,
+    ) -> Option<agent_core.TurnDecision> fails { agent_core.AgentError } {
+        agent_core.AgentHooks.finish_turn(message, tool_results, context, new_messages)?
+    }
+
+    fn prepare_request(
+        context: agent_core.AgentContext,
+        model: agent_core.ModelSpec,
+        thinking_level: agent_core.ThinkingLevel,
+    ) -> Option<agent_core.TurnUpdate> fails { agent_core.AgentError } {
+        agent_core.AgentHooks.prepare_request(context, model, thinking_level)?
+    }
+
+    fn prepare_next_turn(
+        message: agent_core.AssistantMessage,
+        tool_results: Vec<agent_core.ToolResultMessage>,
+        context: agent_core.AgentContext,
+        new_messages: Vec<agent_core.AgentMessage>,
+    ) -> Option<agent_core.TurnUpdate> fails { agent_core.AgentError } {
+        agent_core.AgentHooks.prepare_next_turn(message, tool_results, context, new_messages)?
+    }
+}

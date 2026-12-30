@@ -1,0 +1,274 @@
+namespace assistant
+
+priv fn approval_test_model() -> agent_core.ModelSpec {
+    agent_core.ModelSpec {
+        id: "test-model",
+        name: "Test Model",
+        provider: "test",
+        api: "mock",
+        context_window: 4096,
+        max_tokens: 512,
+    }
+}
+
+priv fn approval_last_assistant_text(messages: Vec<agent_core.AgentMessage>) -> str {
+    let text = ""
+    for message in messages {
+        match message {
+            .Assistant(m) => {
+                text = ""
+                for block in m.content {
+                    match block {
+                        .Text { text: piece } => text.push(piece.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    text
+}
+
+test "approval gate pauses agent and resumes after approve" {
+    let model = approval_test_model()
+    let call = agent_core.ToolCall {
+        id: "call-danger",
+        name: "delete_file",
+        arguments_json: "{\"path\":\"/x\"}",
+    }
+    let calls: Vec<agent_core.ToolCall> = Vec.new()
+    calls.push(call)
+    let scripts: Vec<agent_core.ModelScript> = Vec.new()
+    scripts.push(agent_core.ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(agent_core.ModelScript.text("done", model.clone()))
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    tool_specs.push(agent_core.ToolSpec.new("delete_file", "Delete file", "Delete a file"))
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+    tool_scripts.push(agent_core.ToolScript.ok("call-danger", agent_core.ToolResult.text("deleted")))
+    let required: Vec<str> = Vec.new()
+    required.push("delete_file")
+
+    provide {
+        agent_core.Model.Scripted(move scripts),
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        ApprovalGate(move required),
+        SessionStore.Memory,
+        ApprovalStore.Memory,
+        AuditLog.Memory,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        SessionStore.save_session(Session.new("session-approval", "admin"))
+        let config = agent_core.AgentConfig.new(model.clone())
+        config.session_id = .Some("session-approval")
+        let agent = agent_core.Agent.new(move config)
+
+        agent_core.Agent.prompt_text(mut agent, "delete /x")?
+        assert agent_core.Agent.awaiting_approval(agent)
+        assert agent_core.Agent.pending_approvals(agent).len() == 1
+        assert agent_core.ToolProbe.calls().len() == 0
+
+        let pending = ApprovalStore.list_pending()
+        assert pending.len() == 1
+        let record = pending[0].clone()
+        assert record.status == .Pending
+        assert record.agent_id == agent_core.Agent.id(agent)
+        assert record.session_id is .Some("session-approval")
+        assert record.tool_call_id == "call-danger"
+        assert record.tool_name == "delete_file"
+        assert record.arguments_json == "{\"path\":\"/x\"}"
+        assert record.requested_at_ms == 0
+
+        let loaded_session = SessionStore.load_session("session-approval") ?? Session.new("", "")
+        assert loaded_session.approvals.len() == 1
+        assert loaded_session.approvals[0].id == record.id
+        let encoded = session_to_json(loaded_session)
+        let decoded = session_from_json(encoded) ?? Session.new("", "")
+        assert decoded.approvals.len() == 1
+        assert decoded.approvals[0].status == .Pending
+        assert decoded.approvals[0].tool_name == "delete_file"
+
+        let audit_requested = false
+        for event in AuditLog.events() {
+            if event.action == "approval_requested" {
+                audit_requested = true
+                assert !event.allowed
+                assert event.tool_name == "delete_file"
+                assert event.session_id == "session-approval"
+            }
+        }
+        assert audit_requested
+
+        assert ApprovalStore.decide(record.id.clone(), .Approve, "admin", "looks safe", 1234)
+        assert !ApprovalStore.decide(record.id.clone(), .Deny, "admin", "late", 1235)
+        let approved = ApprovalStore.get(record.id.clone()) ?? record.clone()
+        assert approved.status == .Approved
+        assert approved.decided_by is .Some("admin")
+        assert approved.decided_at_ms is .Some(1234)
+        assert approved.decision_note is .Some("looks safe")
+
+        let after_decision = SessionStore.load_session("session-approval") ?? Session.new("", "")
+        assert after_decision.approvals.len() == 1
+        assert after_decision.approvals[0].status == .Approved
+
+        agent_core.Agent.resume(mut agent)?
+        assert !agent_core.Agent.awaiting_approval(agent)
+        assert agent_core.Agent.pending_approvals(agent).is_empty()
+        assert agent_core.ToolProbe.calls().len() == 1
+        assert approval_last_assistant_text(agent.state.messages.clone()) == "done"
+
+        let audit_approved = false
+        for event in AuditLog.events() {
+            if event.action == "approval_approved" {
+                audit_approved = true
+                assert event.allowed
+                assert event.actor == "admin"
+                assert event.tool_name == "delete_file"
+            }
+        }
+        assert audit_approved
+
+        let resumed_event = false
+        for event in agent_core.EventLog.events_for(agent_core.Agent.id(agent)) {
+            if event is .AgentResumed { .. } {
+                resumed_event = true
+            }
+        }
+        assert resumed_event
+    }
+}
+
+test "denied approval blocks tool and resumes with error result" {
+    let model = approval_test_model()
+    let call = agent_core.ToolCall {
+        id: "call-danger",
+        name: "delete_file",
+        arguments_json: "{\"path\":\"/x\"}",
+    }
+    let calls: Vec<agent_core.ToolCall> = Vec.new()
+    calls.push(call)
+    let scripts: Vec<agent_core.ModelScript> = Vec.new()
+    scripts.push(agent_core.ModelScript.tool_calls(move calls, model.clone()))
+    scripts.push(agent_core.ModelScript.text("finished", model.clone()))
+    let tool_specs: Vec<agent_core.ToolSpec> = Vec.new()
+    tool_specs.push(agent_core.ToolSpec.new("delete_file", "Delete file", "Delete a file"))
+    let tool_scripts: Vec<agent_core.ToolScript> = Vec.new()
+    tool_scripts.push(agent_core.ToolScript.ok("call-danger", agent_core.ToolResult.text("deleted")))
+    let required: Vec<str> = Vec.new()
+    required.push("delete_file")
+
+    provide {
+        agent_core.Model.Scripted(move scripts),
+        agent_core.ToolRuntime.Scripted(move tool_specs, move tool_scripts),
+        agent_core.AgentEvents.Record,
+        agent_core.ContextPolicy.Default,
+        agent_core.AgentHooks.Default,
+        ApprovalGate(move required),
+        SessionStore.Memory,
+        ApprovalStore.Memory,
+        AuditLog.Memory,
+        agent_core.AgentQueues.Memory,
+        agent_core.AgentCancel.Default,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        SessionStore.save_session(Session.new("session-deny", "admin"))
+        let config = agent_core.AgentConfig.new(model.clone())
+        config.session_id = .Some("session-deny")
+        let agent = agent_core.Agent.new(move config)
+        agent_core.Agent.prompt_text(mut agent, "delete /x")?
+        assert agent_core.Agent.awaiting_approval(agent)
+        let pending = ApprovalStore.list_pending()
+        assert pending.len() == 1
+        let record = pending[0].clone()
+        assert ApprovalStore.decide(record.id.clone(), .Deny, "reviewer", "too risky", 2000)
+
+        agent_core.Agent.resume(mut agent)?
+        assert !agent_core.Agent.awaiting_approval(agent)
+        assert agent_core.ToolProbe.calls().len() == 0
+        assert approval_last_assistant_text(agent.state.messages.clone()) == "finished"
+
+        let tool_error = false
+        for message in agent.state.messages {
+            match message {
+                .ToolResult(m) => {
+                    if m.is_error && m.tool_name == "delete_file" {
+                        tool_error = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert tool_error
+
+        let audit_denied = false
+        for event in AuditLog.events() {
+            if event.action == "approval_denied" {
+                audit_denied = true
+                assert !event.allowed
+                assert event.actor == "reviewer"
+            }
+        }
+        assert audit_denied
+    }
+}
+
+test "approval store expires records and codecs validate fields" {
+    provide { SessionStore.Memory, ApprovalStore.Memory } {
+        let request = agent_core.ApprovalRequest.new(
+            "approval-1",
+            9,
+            .Some("session-codec"),
+            "call-1",
+            "write_file",
+            "{\"path\":\"/x\"}",
+            "needs approval",
+        )
+        let record = ApprovalStore.submit(request, 100)
+        assert record.status == .Pending
+        assert record.requested_at_ms == 100
+        assert ApprovalStore.list().len() == 1
+        assert ApprovalStore.find_for_call(9, "call-1") is .Some(_)
+        assert ApprovalStore.find_for_call(9, "missing") is .None
+
+        let encoded = approval_record_to_json(record)
+        let decoded = approval_record_from_json(encoded) ?? ApprovalRecord {
+            id: "",
+            agent_id: 0,
+            session_id: .None,
+            tool_call_id: "",
+            tool_name: "",
+            arguments_json: "",
+            reason: "",
+            status: .Pending,
+            requested_at_ms: 0,
+            decided_at_ms: .None,
+            decided_by: .None,
+            decision_note: .None,
+        }
+        assert decoded.id == "approval-1"
+        assert decoded.status == .Pending
+        assert decoded.session_id is .Some("session-codec")
+        assert decoded.arguments_json == "{\"path\":\"/x\"}"
+
+        assert ApprovalStore.expire("approval-1", 150)
+        assert !ApprovalStore.decide("approval-1", .Approve, "admin", "too late", 200)
+        let expired = ApprovalStore.get("approval-1") ?? record.clone()
+        assert expired.status == .Expired
+        assert expired.decided_at_ms is .Some(150)
+        assert ApprovalStore.list_pending().is_empty()
+
+        assert approval_record_from_json("not json") is .None
+        assert approval_record_from_json("{\"id\":\"x\",\"status\":\"unknown\"}") is .None
+        let bad_records = json_parse_value("{\"not\":\"array\"}") ?? std.json.Value.Null
+        assert decode_approval_records(bad_records) is .None
+        ApprovalStore.clear()
+        assert ApprovalStore.list().is_empty()
+    }
+}

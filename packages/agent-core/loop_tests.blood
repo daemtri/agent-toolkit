@@ -41,6 +41,9 @@ priv fn lt_event_name(event: AgentEvent) -> str {
         .ToolExecutionStart { .. } => "tool_execution_start",
         .ToolExecutionUpdate { .. } => "tool_execution_update",
         .ToolExecutionEnd { .. } => "tool_execution_end",
+        .ApprovalRequired { .. } => "approval_required",
+        .AgentPaused { .. } => "agent_paused",
+        .AgentResumed { .. } => "agent_resumed",
     }
 }
 

@@ -14,7 +14,7 @@ Every external boundary is an effect requested through `needs`:
 
 | Service | Purpose |
 | --- | --- |
-| `Model` | Open a `ModelRequest` (agent id + options), pull `ModelChunk` deltas/final, close |
+| `Model` | `stream(req, on_chunk)` for live callback chunks (used by the loop), plus pull `open`/`next`/`close` compatibility |
 | `ToolRuntime` | List tool specs, prepare/validate a call, execute(agent_id, call, args) |
 | `AgentEvents` | Emit `(agent_id, AgentEvent)` lifecycle events |
 | `ContextPolicy` | `transform` context and `to_llm` conversion before model calls |
@@ -74,6 +74,24 @@ is preserved when a hook fails mid-run.
 
 - `AgentConfig.tools = .None` uses the ambient `ToolRuntime.specs()` loadout;
   `.Some(vec)` locks that agent to the given tool set (including an empty set).
+- `AgentContext.session_id` carries `AgentConfig.session_id` to hooks so
+  approval policies can associate requests with a persisted session.
+
+## Approval pause and resume
+
+A `before_tool_call` hook can return
+`BeforeToolCallDecision.approval(ApprovalRequest { .. })`. The loop prepares
+the whole tool batch first, emits `ApprovalRequired` for each pending request
+and `AgentPaused` (without executing any tool in the batch), and returns with
+the assistant tool-call message kept in history.
+
+- Inspect `Agent.awaiting_approval(agent)` / `Agent.pending_approvals(agent)`
+- Resolve approval records outside the loop, then call `Agent.resume(mut agent)`
+- Re-entering the hooks allows approved calls, blocks denied/expired calls,
+  emits `AgentResumed`, executes the batch, and continues the model loop
+- `Agent.prompt_text` / `Agent.continue` refuse to run while approval is pending
+- `Model.stream` streams provider chunks through `MessageUpdate` events live;
+  `MessageStart` is emitted before the first delta and `MessageEnd` on finish
 - `AgentConfig.model_options` carries `temperature`, `max_tokens`,
   `cache_retention`, `transport`, headers, metadata, thinking budget, and retry
   delay into `ModelRequest.options`.

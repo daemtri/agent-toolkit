@@ -59,7 +59,7 @@ pub fn AuditEvent.new(
     }
 }
 
-pub service AuditLog {
+pub shareable service AuditLog {
     fn record(event: AuditEvent);
     fn events() -> Vec<AuditEvent>;
     fn len() -> u64;

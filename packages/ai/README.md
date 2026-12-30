@@ -49,12 +49,13 @@ Included:
 - `openai_compatible_provider(name, base_url, model_ids)` helper for
   Ollama/vLLM/LM Studio/proxy endpoints
 - `agent_core` adapter layer `ai.ModelBridge` implementing
-  `agent_core.Model` (with tool calls, thinking, usage, and streaming deltas)
-
-Not included yet (later phases): OAuth/credential store, Google/Vertex/Azure,
-Bedrock, image generation, classifiers, telemetry, CLI, live incremental
-network streaming (Transport is request/response in Phase 1; events are emitted
-in protocol order from the parsed response).
+  `agent_core.Model` (with tool calls, thinking, usage, and live streaming):
+  `Model.stream` maps incremental `AssistantEvent`s from the observing provider
+  parser directly to `ModelChunk`s as SSE data arrives; `open`/`next`/`close`
+  remain available as a pull/buffered compatibility path
+- Catalog providers include 18 international/domestic providers; Azure, Google,
+  images, classifiers, telemetry, and MCP integration are covered in their
+  respective packages/sections
 
 ## Quick start with Faux layers
 

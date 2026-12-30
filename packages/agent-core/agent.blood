@@ -90,6 +90,8 @@ pub fn Agent.new(move config: AgentConfig) -> Agent {
             streaming_message: .None,
             pending_tool_calls: Set.new(),
             error_message: .None,
+            awaiting_approval: false,
+            pending_approvals: Vec.new(),
         },
         tool_execution,
         session_id,
@@ -157,6 +159,14 @@ pub fn Agent.tools(a: Agent) -> Vec<ToolSpec> {
     a.state.tools.clone()
 }
 
+pub fn Agent.awaiting_approval(a: Agent) -> bool {
+    a.state.awaiting_approval
+}
+
+pub fn Agent.pending_approvals(a: Agent) -> Vec<ApprovalRequest> {
+    a.state.pending_approvals.clone()
+}
+
 pub fn Agent.reset(mut a: Agent) needs { AgentQueues } fails { AgentError } {
     if a.running {
         fail AgentError.new("Agent is already processing. Wait for completion before resetting.")
@@ -173,6 +183,8 @@ pub fn Agent.reset(mut a: Agent) needs { AgentQueues } fails { AgentError } {
     a.state.streaming_message = .None
     a.state.pending_tool_calls = Set.new()
     a.state.error_message = .None
+    a.state.awaiting_approval = false
+    a.state.pending_approvals = Vec.new()
     AgentQueues.clear_steering(a.id)
     AgentQueues.clear_follow_up(a.id)
 }
@@ -208,6 +220,17 @@ priv fn apply_agent_event(mut a: Agent, move event: AgentEvent) {
         .AgentEnd { .. } => {
             a.state.streaming_message = .None
             a.state.pending_tool_calls = Set.new()
+            a.state.awaiting_approval = false
+            a.state.pending_approvals = Vec.new()
+        },
+        .AgentPaused { requests } => {
+            a.state.awaiting_approval = true
+            a.state.pending_approvals = requests
+            a.state.streaming_message = .None
+        },
+        .AgentResumed { .. } => {
+            a.state.awaiting_approval = false
+            a.state.pending_approvals = Vec.new()
         },
         _ => (),
     }
@@ -230,7 +253,9 @@ priv fn agent_loop_config(a: Agent, skip_initial_steering: bool) -> AgentLoopCon
 }
 
 priv fn agent_context(a: Agent) -> AgentContext {
-    AgentContext.for_agent(a.id, a.state.messages.clone(), a.state.tools.clone())
+    let context = AgentContext.for_agent(a.id, a.state.messages.clone(), a.state.tools.clone())
+    context.session_id = a.session_id.clone()
+    context
 }
 
 priv fn agent_resolve_tools(mut a: Agent) needs { ToolRuntime } {
@@ -280,6 +305,9 @@ fails { AgentError } {
     if a.running {
         fail AgentError.new("Agent is already processing. Wait for completion before prompting.")
     }
+    if a.state.awaiting_approval {
+        fail AgentError.new("Agent is awaiting approval. Resolve approvals and call Agent.resume.")
+    }
     agent_resolve_tools(mut a)
     a.running = true
     a.state.is_streaming = true
@@ -304,6 +332,9 @@ priv fn agent_run_continue(
 fails { AgentError } {
     if a.running {
         fail AgentError.new("Agent is already processing. Wait for completion before continuing.")
+    }
+    if a.state.awaiting_approval {
+        fail AgentError.new("Agent is awaiting approval. Resolve approvals and call Agent.resume.")
     }
     agent_resolve_tools(mut a)
     a.running = true
@@ -345,11 +376,53 @@ fails { AgentError } {
     agent_run_prompt(mut a, move messages, false)?
 }
 
+pub fn Agent.resume(mut a: Agent)
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    if a.running {
+        fail AgentError.new("Agent is already processing. Wait for completion before resuming.")
+    }
+    if !a.state.awaiting_approval {
+        fail AgentError.new("Agent is not awaiting approval")
+    }
+    if a.state.messages.is_empty() {
+        fail AgentError.new("No messages to resume from")
+    }
+    let last = a.state.messages.get_cloned(a.state.messages.len() - 1) ?? AgentMessage.Custom {
+        kind: "",
+        content: Vec.new(),
+        timestamp_ms: 0,
+    }
+    let assistant = match last {
+        .Assistant(message) => message,
+        _ => fail AgentError.new("Agent paused without a pending assistant message"),
+    }
+    let requests = a.state.pending_approvals.clone()
+    a.running = true
+    a.state.is_streaming = true
+    a.state.streaming_message = .None
+    a.state.pending_tool_calls = Set.new()
+    a.state.error_message = .None
+    let context = agent_context(a)
+    let config = agent_loop_config(a, false)
+    let result = try run_agent_loop_resume_observing(
+        move context,
+        move config,
+        move assistant,
+        move requests,
+        |event: AgentEvent| { apply_agent_event(mut a, event.clone()) },
+    )
+    agent_finish_run(mut a, move result)?
+}
+
 pub fn Agent.continue(mut a: Agent)
 needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
 fails { AgentError } {
     if a.running {
         fail AgentError.new("Agent is already processing. Wait for completion before continuing.")
+    }
+    if a.state.awaiting_approval {
+        fail AgentError.new("Agent is awaiting approval. Resolve approvals and call Agent.resume.")
     }
     if a.state.messages.is_empty() {
         fail AgentError.new("No messages to continue from")

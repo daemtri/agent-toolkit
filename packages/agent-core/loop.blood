@@ -277,6 +277,12 @@ priv fn tool_spec_by_name(specs: Vec<ToolSpec>, name: str) -> Option<ToolSpec> {
 priv enum PreparedCallState {
     Immediate { outcome: ToolOutcome },
     Ready { prepared: PreparedToolCall },
+    Approval { request: ApprovalRequest },
+}
+
+priv struct PlannedCall {
+    call: ToolCall,
+    state: PreparedCallState,
 }
 
 priv fn immediate_outcome(call: ToolCall, result: ToolResult) -> ToolOutcome {
@@ -322,13 +328,22 @@ needs { ToolRuntime, AgentHooks } {
             }
         },
     }
-    if decision is .Some(d) && d.block {
-        let message = d.reason ?? "Tool execution was blocked"
-        let result = ToolResult.error(message)
-        result.terminate = d.terminate
-        return PreparedCallState.Immediate {
-            outcome: immediate_outcome(call, result),
-        }
+    match decision {
+        .Some(d) => {
+            match d.approval_request.clone() {
+                .Some(request) => return PreparedCallState.Approval { request },
+                .None => (),
+            }
+            if d.block {
+                let message = d.reason.clone() ?? "Tool execution was blocked"
+                let result = ToolResult.error(message)
+                result.terminate = d.terminate
+                return PreparedCallState.Immediate {
+                    outcome: immediate_outcome(call, result),
+                }
+            }
+        },
+        .None => (),
     }
     PreparedCallState.Ready { prepared }
 }
@@ -357,6 +372,17 @@ priv fn emit_tool_end(
         is_error: outcome.is_error,
         duration_ms: outcome.duration_ms,
     }, on_event)?
+}
+
+priv fn emit_pause_events(
+    agent_id: u64,
+    requests: Vec<ApprovalRequest>,
+    on_event: (AgentEvent) -> (),
+) needs { AgentEvents } fails { AgentError } {
+    for request in requests {
+        emit_event(agent_id, AgentEvent.ApprovalRequired { request: request.clone() }, on_event)?
+    }
+    emit_event(agent_id, AgentEvent.AgentPaused { requests: requests.clone() }, on_event)?
 }
 
 priv fn emit_tool_end_direct(
@@ -477,6 +503,32 @@ priv fn emit_tool_result_message(
 priv struct ToolBatch {
     messages: Vec<ToolResultMessage>,
     terminate: bool,
+    pending_approvals: Vec<ApprovalRequest>,
+}
+
+priv fn prepare_tool_batch(
+    context: AgentContext,
+    assistant_message: AssistantMessage,
+    move calls: Vec<ToolCall>,
+    specs: Vec<ToolSpec>,
+) -> Vec<PlannedCall>
+needs { ToolRuntime, AgentHooks } {
+    let planned: Vec<PlannedCall> = Vec.new()
+    for call in move calls {
+        let state = prepare_tool_call(context, assistant_message, call.clone(), specs)
+        planned.push(PlannedCall { call, state })
+    }
+    planned
+}
+
+priv fn approvals_from_planned(planned: Vec<PlannedCall>) -> Vec<ApprovalRequest> {
+    let approvals: Vec<ApprovalRequest> = Vec.new()
+    for item in planned {
+        if item.state is .Approval { request } {
+            approvals.push(request.clone())
+        }
+    }
+    approvals
 }
 
 priv fn execute_tool_calls_sequential(
@@ -488,12 +540,22 @@ priv fn execute_tool_calls_sequential(
 ) -> ToolBatch
 needs { ToolRuntime, AgentEvents, AgentHooks, std.sys.Clock }
 fails { AgentError } {
+    let planned = prepare_tool_batch(context, assistant_message, move calls, specs)
+    let approvals = approvals_from_planned(planned.clone())
+    if !approvals.is_empty() {
+        emit_pause_events(context.agent_id, approvals.clone(), on_event)?
+        return ToolBatch {
+            messages: Vec.new(),
+            terminate: false,
+            pending_approvals: approvals,
+        }
+    }
     let messages: Vec<ToolResultMessage> = Vec.new()
     let all_terminate: bool = true
     let count: u64 = 0
-    for call in move calls {
-        emit_tool_start(context.agent_id, call, on_event)?
-        let state = prepare_tool_call(context, assistant_message, call, specs)
+    for item in move planned {
+        let PlannedCall { call, state } = item
+        emit_tool_start(context.agent_id, call.clone(), on_event)?
         let outcome = match state {
             .Immediate { outcome } => {
                 emit_tool_end(context.agent_id, outcome, on_event)?
@@ -504,6 +566,7 @@ fails { AgentError } {
                 emit_tool_end(context.agent_id, executed, on_event)?
                 executed
             },
+            .Approval { .. } => fail AgentError.new("unexpected approval during tool execution"),
         }
         if !outcome.result.terminate {
             all_terminate = false
@@ -515,6 +578,7 @@ fails { AgentError } {
     ToolBatch {
         messages,
         terminate: count > 0 && all_terminate,
+        pending_approvals: Vec.new(),
     }
 }
 
@@ -534,7 +598,7 @@ fails { AgentError } {
         let result_message = emit_tool_result_message(agent_id, outcome, on_event)?
         messages.push(move result_message)
     }
-    ToolBatch { messages, terminate: false }
+    ToolBatch { messages, terminate: false, pending_approvals: Vec.new() }
 }
 
 priv enum ParallelJob {
@@ -562,10 +626,21 @@ priv fn execute_tool_calls_parallel(
 ) -> ToolBatch
 needs { ToolRuntime, AgentEvents, AgentHooks, std.tasks.Tasks, std.sys.Clock }
 fails { AgentError } {
+    let planned = prepare_tool_batch(context, assistant_message, move calls, specs)
+    let approvals = approvals_from_planned(planned.clone())
+    if !approvals.is_empty() {
+        emit_pause_events(context.agent_id, approvals.clone(), on_event)?
+        return ToolBatch {
+            messages: Vec.new(),
+            terminate: false,
+            pending_approvals: approvals,
+        }
+    }
+
     let jobs: Vec<ParallelJob> = Vec.new()
-    for call in move calls {
-        emit_tool_start(context.agent_id, call, on_event)?
-        let state = prepare_tool_call(context, assistant_message, call, specs)
+    for item in move planned {
+        let PlannedCall { call, state } = item
+        emit_tool_start(context.agent_id, call.clone(), on_event)?
         match state {
             .Immediate { outcome } => {
                 emit_tool_end(context.agent_id, outcome, on_event)?
@@ -574,6 +649,7 @@ fails { AgentError } {
             .Ready { prepared } => {
                 jobs.push(ParallelJob.Ready { call, prepared })
             },
+            .Approval { .. } => fail AgentError.new("unexpected approval during parallel tool execution"),
         }
     }
 
@@ -622,6 +698,7 @@ fails { AgentError } {
     ToolBatch {
         messages,
         terminate: count > 0 && all_terminate,
+        pending_approvals: Vec.new(),
     }
 }
 
@@ -704,7 +781,7 @@ fails { AgentError } {
         current_context.messages.push(message.clone())
         new_messages.push(message)
     }
-    run_loop(move current_context, move config, move new_messages, on_event)?
+    run_loop(move current_context, move config, move new_messages, Option.None, on_event)?
 }
 
 pub fn run_agent_loop_continue(
@@ -734,20 +811,65 @@ fails { AgentError } {
     context.agent_id = agent_id
     emit_event(agent_id, AgentEvent.AgentStart, on_event)?
     emit_event(agent_id, AgentEvent.TurnStart, on_event)?
-    run_loop(move context, move config, Vec.new(), on_event)?
+    run_loop(move context, move config, Vec.new(), Option.None, on_event)?
+}
+
+pub fn run_agent_loop_resume(
+    move context: AgentContext,
+    move config: AgentLoopConfig,
+    move assistant: AssistantMessage,
+    move requests: Vec<ApprovalRequest>,
+) -> Vec<AgentMessage>
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    run_agent_loop_resume_observing(move context, move config, move assistant, move requests, ignore_event)?
+}
+
+pub fn run_agent_loop_resume_observing(
+    move context: AgentContext,
+    move config: AgentLoopConfig,
+    move assistant: AssistantMessage,
+    move requests: Vec<ApprovalRequest>,
+    on_event: (AgentEvent) -> (),
+) -> Vec<AgentMessage>
+needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
+fails { AgentError } {
+    let agent_id = config.agent_id
+    let current_context = context
+    current_context.agent_id = agent_id
+    if current_context.session_id is .None {
+        current_context.session_id = config.session_id.clone()
+    }
+    run_loop(
+        move current_context,
+        move config,
+        Vec.new(),
+        Option.Some(ResumeTurn { assistant, requests }),
+        on_event,
+    )?
+}
+
+priv struct ResumeTurn {
+    assistant: AssistantMessage,
+    requests: Vec<ApprovalRequest>,
 }
 
 priv fn run_loop(
     move initial_context: AgentContext,
     move initial_config: AgentLoopConfig,
     move initial_new_messages: Vec<AgentMessage>,
+    move initial_resume: Option<ResumeTurn>,
     on_event: (AgentEvent) -> (),
 ) -> Vec<AgentMessage>
 needs { Model, ToolRuntime, AgentEvents, ContextPolicy, AgentHooks, AgentQueues, AgentCancel, std.tasks.Tasks, std.sys.Clock }
 fails { AgentError } {
     let current_context = initial_context
     let config = initial_config
+    if current_context.session_id is .None {
+        current_context.session_id = config.session_id.clone()
+    }
     let new_messages = initial_new_messages
+    let resume_turn = initial_resume
     let has_last_turn = false
     let last_message: Option<AssistantMessage> = .None
     let last_tool_results: Vec<ToolResultMessage> = Vec.new()
@@ -762,6 +884,70 @@ fails { AgentError } {
     let done = false
     while !done {
         let has_more_tool_calls = true
+        match resume_turn.clone() {
+            .Some(turn) => {
+                resume_turn = .None
+                let assistant_message = turn.assistant
+                emit_event(
+                    config.agent_id,
+                    AgentEvent.AgentResumed { requests: turn.requests.clone() },
+                    on_event,
+                )?
+                let calls = collect_tool_calls(assistant_message.content.clone())
+                let tool_results: Vec<ToolResultMessage> = Vec.new()
+                has_more_tool_calls = false
+                if !calls.is_empty() {
+                    let batch = if assistant_message.stop_reason == .Length {
+                        fail_truncated_tool_calls(config.agent_id, move calls, on_event)?
+                    } else {
+                        execute_tool_calls(
+                            current_context,
+                            assistant_message.clone(),
+                            move calls,
+                            config,
+                            on_event,
+                        )?
+                    }
+                    if !batch.pending_approvals.is_empty() {
+                        return new_messages
+                    }
+                    for item in move batch.messages {
+                        let agent_item = AgentMessage.ToolResult(item.clone())
+                        current_context.messages.push(agent_item.clone())
+                        new_messages.push(agent_item)
+                        tool_results.push(item)
+                    }
+                    has_more_tool_calls = !batch.terminate
+                }
+                let decision_result = try AgentHooks.finish_turn(
+                    assistant_message.clone(),
+                    tool_results.clone(),
+                    current_context,
+                    new_messages,
+                )
+                let decision = match decision_result {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+                emit_event(config.agent_id, AgentEvent.TurnEnd {
+                    message: assistant_message.clone(),
+                    tool_results: tool_results.clone(),
+                }, on_event)?
+                last_message = .Some(assistant_message)
+                last_tool_results = tool_results
+                has_last_turn = true
+                if decision is .Some(.End) {
+                    emit_event(config.agent_id, AgentEvent.AgentEnd { messages: new_messages.clone() }, on_event)?
+                    return new_messages
+                }
+                explicit_continuation = decision is .Some(.Continue)
+                pending = AgentQueues.take_steering(config.agent_id)
+                if has_more_tool_calls || !pending.is_empty() {
+                    explicit_continuation = false
+                }
+            },
+            .None => (),
+        }
         while has_more_tool_calls || !pending.is_empty() {
             let prepared_messages: Vec<AgentMessage> = Vec.new()
             if has_last_turn {
@@ -853,6 +1039,9 @@ fails { AgentError } {
                         config,
                         on_event,
                     )?
+                }
+                if !batch.pending_approvals.is_empty() {
+                    return new_messages
                 }
                 for item in move batch.messages {
                     let agent_item = AgentMessage.ToolResult(item.clone())

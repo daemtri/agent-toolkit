@@ -336,6 +336,38 @@ pub enum ModelChunk {
     Final { message: AssistantMessage },
 }
 
+/// Tool call awaiting human approval. `id` is stable per agent + tool call.
+@derive(Show)
+pub struct ApprovalRequest {
+    pub id: str,
+    pub agent_id: u64,
+    pub session_id: Option<str>,
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub arguments_json: str,
+    pub reason: str,
+}
+
+pub fn ApprovalRequest.new(
+    move id: str,
+    agent_id: u64,
+    session_id: Option<str>,
+    move tool_call_id: str,
+    move tool_name: str,
+    move arguments_json: str,
+    move reason: str,
+) -> ApprovalRequest {
+    ApprovalRequest {
+        id,
+        agent_id,
+        session_id: session_id.clone(),
+        tool_call_id,
+        tool_name,
+        arguments_json,
+        reason,
+    }
+}
+
 pub enum AgentEvent {
     AgentStart,
     AgentEnd { messages: Vec<AgentMessage> },
@@ -353,6 +385,9 @@ pub enum AgentEvent {
         is_error: bool,
         duration_ms: Option<u64>,
     },
+    ApprovalRequired { request: ApprovalRequest },
+    AgentPaused { requests: Vec<ApprovalRequest> },
+    AgentResumed { requests: Vec<ApprovalRequest> },
 }
 
 /// Event log entry tagged with the agent that emitted it.
@@ -363,13 +398,14 @@ pub struct AgentEventRecord {
 
 pub struct AgentContext {
     pub agent_id: u64,
+    pub session_id: Option<str>,
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<ToolSpec>,
     pub tools_explicit: bool,
 }
 
 pub fn AgentContext.new(move messages: Vec<AgentMessage>) -> AgentContext {
-    AgentContext { agent_id: 0, messages, tools: Vec.new(), tools_explicit: false }
+    AgentContext { agent_id: 0, session_id: .None, messages, tools: Vec.new(), tools_explicit: false }
 }
 
 pub fn AgentContext.for_agent(
@@ -377,7 +413,7 @@ pub fn AgentContext.for_agent(
     move messages: Vec<AgentMessage>,
     move tools: Vec<ToolSpec>,
 ) -> AgentContext {
-    AgentContext { agent_id, messages, tools, tools_explicit: true }
+    AgentContext { agent_id, session_id: .None, messages, tools, tools_explicit: true }
 }
 
 pub struct AgentLoopConfig {
@@ -423,14 +459,24 @@ pub struct BeforeToolCallDecision {
     pub block: bool,
     pub reason: Option<str>,
     pub terminate: bool,
+    pub approval_request: Option<ApprovalRequest>,
 }
 
 pub fn BeforeToolCallDecision.allow() -> BeforeToolCallDecision {
-    BeforeToolCallDecision { block: false, reason: .None, terminate: false }
+    BeforeToolCallDecision { block: false, reason: .None, terminate: false, approval_request: .None }
 }
 
 pub fn BeforeToolCallDecision.block(move reason: str, terminate: bool) -> BeforeToolCallDecision {
-    BeforeToolCallDecision { block: true, reason: .Some(reason), terminate }
+    BeforeToolCallDecision { block: true, reason: .Some(reason), terminate, approval_request: .None }
+}
+
+pub fn BeforeToolCallDecision.approval(move request: ApprovalRequest) -> BeforeToolCallDecision {
+    BeforeToolCallDecision {
+        block: false,
+        reason: .None,
+        terminate: false,
+        approval_request: .Some(request),
+    }
 }
 
 /// Partial override for a finalized tool result. Omitted fields keep the
@@ -509,5 +555,7 @@ pub struct AgentState {
     pub streaming_message: Option<AgentMessage>,
     pub pending_tool_calls: Set<str>,
     pub error_message: Option<str>,
+    pub awaiting_approval: bool,
+    pub pending_approvals: Vec<ApprovalRequest>,
 }
 

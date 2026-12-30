@@ -6,6 +6,7 @@ pub struct Session {
     pub title: str,
     pub system_prompt: str,
     pub messages: Vec<agent_core.AgentMessage>,
+    pub approvals: Vec<ApprovalRecord>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -17,6 +18,7 @@ pub fn Session.new(move id: str, move user_id: str) -> Session {
         title: "",
         system_prompt: "",
         messages: Vec.new(),
+        approvals: Vec.new(),
         created_at_ms: 0,
         updated_at_ms: 0,
     }
@@ -42,7 +44,7 @@ pub fn SessionRun.new(move id: str, move session_id: str, started_at_ms: u64) ->
     }
 }
 
-pub service SessionStore {
+pub shareable service SessionStore {
     fn save_session(session: Session);
     fn load_session(session_id: str) -> Option<Session>;
     fn list_sessions(user_id: str) -> Vec<Session>;
@@ -550,6 +552,7 @@ pub fn session_to_json(session: Session) -> str {
     parts.push(j_field_str("title", session.title))
     parts.push(j_field_str("system_prompt", session.system_prompt))
     parts.push(j_field_raw("messages", encode_messages(session.messages)))
+    parts.push(j_field_raw("approvals", encode_approval_records(session.approvals)))
     parts.push(j_field_u64("created_at_ms", session.created_at_ms))
     parts.push(j_field_u64("updated_at_ms", session.updated_at_ms))
     j_object(parts)
@@ -562,12 +565,20 @@ pub fn session_from_json(text: str) -> Option<Session> {
         return Option.None
     }
     let .Some(messages) = decode_messages(root) else { return Option.None }
+    let approvals: Vec<ApprovalRecord> = match v_get(root, "approvals") {
+        .Some(value) => match decode_approval_records(value) {
+            .Some(list) => list,
+            .None => return Option.None,
+        },
+        .None => Vec.new(),
+    }
     Option.Some(Session {
         id,
         user_id: v_str(root, "user_id") ?? "",
         title: v_str(root, "title") ?? "",
         system_prompt: v_str(root, "system_prompt") ?? "",
         messages,
+        approvals,
         created_at_ms: v_u64(root, "created_at_ms") ?? 0,
         updated_at_ms: v_u64(root, "updated_at_ms") ?? 0,
     })
