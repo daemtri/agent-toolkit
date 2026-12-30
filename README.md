@@ -2,13 +2,12 @@
 
 本项目是参考 [pi](https://github.com/earendil-works/pi) 的实现、使用
 [Blood](https://github.com/anomalyco/blood) 语言原生设计与实现的 **Blood 版 agent
-工具集**。它不是 TypeScript 代码的逐行翻译，而是按 Blood 的代数效应、
-`service`/`layer`、typed failure 和所有权模型重新设计。
+工具集**。
 
 This is a Blood-language implementation of the agent toolkit concepts from
 [pi](https://github.com/earendil-works/pi), designed natively with Blood's
 algebraic effects, `service`/`layer` boundaries, typed failures, and ownership
-model rather than a line-by-line TypeScript translation.
+model.
 
 ## 包
 
