@@ -1,0 +1,193 @@
+namespace env
+
+priv fn protocol_test_payload() -> Vec<u8> {
+    let payload: Vec<u8> = Vec.new()
+    payload.push(0u8)
+    payload.push(1u8)
+    payload.push(255u8)
+    payload
+}
+
+priv fn protocol_test_bytes(frame: Frame) -> Vec<u8> {
+    match encode_frame(frame) {
+        .Ok(bytes) => bytes.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+test "env protocol frame roundtrip kinds and payload" {
+    let request = Frame.new(.Request, 7u32, "{\"op\":\"hello\",\"protocol\":1}", protocol_test_payload())
+    let bytes = protocol_test_bytes(request.clone())
+    assert bytes.len() == 4 + 9 + request.json.len() + 3
+    match decode_frame(bytes) {
+        .Ok(frame) => {
+            assert frame.kind == .Request
+            assert frame.id == 7u32
+            assert frame.json == "{\"op\":\"hello\",\"protocol\":1}"
+            assert frame.payload.len() == 3
+            assert frame.payload[0] == 0u8
+            assert frame.payload[1] == 1u8
+            assert frame.payload[2] == 255u8
+        },
+        .Err(_) => assert false,
+    }
+
+    let kinds: Vec<FrameKind> = Vec.new()
+    kinds.push(.Result)
+    kinds.push(.Error)
+    kinds.push(.Event)
+    kinds.push(.Cancel)
+    kinds.push(.Ping)
+    let i = 0u64
+    while i < kinds.len() {
+        let frame = Frame.new(kinds[i], (i + 1u64).to_u32(), "{}", Vec.new())
+        match decode_frame(protocol_test_bytes(frame)) {
+            .Ok(decoded) => {
+                assert decoded.kind == kinds[i]
+                assert decoded.id == (i + 1u64).to_u32()
+                assert decoded.json == "{}"
+                assert decoded.payload.is_empty()
+            },
+            .Err(_) => assert false,
+        }
+        i += 1
+    }
+}
+
+test "env protocol decodes multiple frames" {
+    let stream: Vec<u8> = Vec.new()
+    let first = protocol_test_bytes(Frame.new(.Request, 1u32, "{\"op\":\"a\"}", protocol_test_payload()))
+    let second = protocol_test_bytes(Frame.new(.Result, 1u32, "{\"ok\":true}", Vec.new()))
+    let third = protocol_test_bytes(Frame.new(.Ping, 0u32, "{}", Vec.new()))
+    let i = 0u64
+    while i < first.len() {
+        stream.push(first[i])
+        i += 1
+    }
+    i = 0u64
+    while i < second.len() {
+        stream.push(second[i])
+        i += 1
+    }
+    i = 0u64
+    while i < third.len() {
+        stream.push(third[i])
+        i += 1
+    }
+    match decode_frames(stream) {
+        .Ok(frames) => {
+            assert frames.len() == 3
+            assert frames[0].kind == .Request
+            assert frames[0].payload.len() == 3
+            assert frames[1].kind == .Result
+            assert frames[1].json == "{\"ok\":true}"
+            assert frames[2].kind == .Ping
+        },
+        .Err(_) => assert false,
+    }
+    let empty: Vec<u8> = Vec.new()
+    match decode_frames(empty) {
+        .Ok(frames) => assert frames.is_empty(),
+        .Err(_) => assert false,
+    }
+}
+
+test "env protocol rejects malformed and oversized frames" {
+    let valid = protocol_test_bytes(Frame.new(.Request, 3u32, "{}", Vec.new()))
+    let truncated = valid.slice(0, valid.len() - 1)
+    match decode_frame(truncated) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .MalformedFrame,
+    }
+
+    let extra: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < valid.len() {
+        extra.push(valid[i])
+        i += 1
+    }
+    extra.push(1u8)
+    match decode_frame(extra) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .MalformedFrame,
+    }
+
+    let bad_type: Vec<u8> = Vec.new()
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(9u8)
+    bad_type.push(99u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(1u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    bad_type.push(0u8)
+    match decode_frame(bad_type) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .MalformedFrame,
+    }
+
+    let bad_utf8: Vec<u8> = Vec.new()
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(10u8)
+    bad_utf8.push(1u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(1u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(0u8)
+    bad_utf8.push(1u8)
+    bad_utf8.push(255u8)
+    match decode_frame(bad_utf8) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .MalformedFrame,
+    }
+
+    let oversize: Vec<u8> = Vec.new()
+    oversize.push(1u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    oversize.push(1u8)
+    oversize.push(1u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    oversize.push(1u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    oversize.push(0u8)
+    match decode_frame(oversize) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .FrameTooLarge,
+    }
+
+    let too_small: Vec<u8> = Vec.new()
+    too_small.push(0u8)
+    too_small.push(0u8)
+    too_small.push(0u8)
+    too_small.push(8u8)
+    too_small.push(1u8)
+    too_small.push(0u8)
+    too_small.push(0u8)
+    too_small.push(0u8)
+    too_small.push(1u8)
+    too_small.push(0u8)
+    too_small.push(0u8)
+    too_small.push(0u8)
+    match decode_frame(too_small) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.code == .MalformedFrame,
+    }
+}

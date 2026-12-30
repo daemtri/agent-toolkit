@@ -1,0 +1,159 @@
+namespace env
+
+pub const PROTOCOL_VERSION: u32 = 1
+pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum FrameKind {
+    Request,
+    Result,
+    Error,
+    Event,
+    Cancel,
+    Ping,
+}
+
+priv fn protocol_kind_code(kind: FrameKind) -> u8 {
+    match kind {
+        .Request => 1u8,
+        .Result => 2u8,
+        .Error => 3u8,
+        .Event => 4u8,
+        .Cancel => 5u8,
+        .Ping => 6u8,
+    }
+}
+
+priv fn protocol_kind_from_code(code: u8) -> Option<FrameKind> {
+    match code {
+        1u8 => Option.Some(.Request),
+        2u8 => Option.Some(.Result),
+        3u8 => Option.Some(.Error),
+        4u8 => Option.Some(.Event),
+        5u8 => Option.Some(.Cancel),
+        6u8 => Option.Some(.Ping),
+        _ => Option.None,
+    }
+}
+
+@derive(Show)
+pub struct Frame {
+    pub kind: FrameKind,
+    pub id: u32,
+    pub json: str,
+    pub payload: Vec<u8>,
+}
+
+pub fn Frame.new(
+    kind: FrameKind,
+    id: u32,
+    move json: str,
+    move payload: Vec<u8>,
+) -> Frame {
+    Frame {
+        kind,
+        id,
+        json,
+        payload,
+    }
+}
+
+pub fn encode_frame(frame: Frame) -> Result<Vec<u8>, EnvError> {
+    let json_len = frame.json.len()
+    let payload_len = frame.payload.len()
+    let body_len = 9u64 + json_len + payload_len
+    if body_len > MAX_FRAME_BYTES {
+        return Result.Err(EnvError.new(.FrameTooLarge, "frame exceeds 16 MiB limit"))
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + body_len)
+    out.push_u32_be(body_len.to_u32())
+    out.push_byte(protocol_kind_code(frame.kind))
+    out.push_u32_be(frame.id)
+    out.push_u32_be(json_len.to_u32())
+    out.push_str(frame.json)
+    out.push_bytes(frame.payload)
+    Result.Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn protocol_read_u32_be(bytes: [u8], at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn protocol_decode_at(
+    bytes: [u8],
+    offset: u64,
+) -> Result<(Frame, u64), EnvError> {
+    if bytes.len() - offset < 4u64 {
+        return Result.Err(EnvError.new(.MalformedFrame, "truncated frame header"))
+    }
+    let body_len = protocol_read_u32_be(bytes, offset).to_u64()
+    if body_len > MAX_FRAME_BYTES {
+        return Result.Err(EnvError.new(.FrameTooLarge, "frame exceeds 16 MiB limit"))
+    }
+    if body_len < 9u64 {
+        return Result.Err(EnvError.new(.MalformedFrame, "frame body is too short"))
+    }
+    let total = 4u64 + body_len
+    if bytes.len() - offset < total {
+        return Result.Err(EnvError.new(.MalformedFrame, "truncated frame body"))
+    }
+    let kind_code = bytes[offset + 4u64]
+    let .Some(kind) = protocol_kind_from_code(kind_code) else {
+        let message = "unknown frame type ${kind_code}"
+        return Result.Err(EnvError.new(.MalformedFrame, message))
+    }
+    let id = protocol_read_u32_be(bytes, offset + 5u64)
+    let json_len = protocol_read_u32_be(bytes, offset + 9u64).to_u64()
+    if json_len > body_len - 9u64 {
+        return Result.Err(EnvError.new(.MalformedFrame, "frame JSON length exceeds body"))
+    }
+    let json_start = offset + 13u64
+    let json_end = json_start + json_len
+    let json = match try std.text.from_utf8_slice(bytes[json_start..json_end]) {
+        .Ok(text) => text,
+        .Err(_) => return Result.Err(EnvError.new(.MalformedFrame, "frame JSON is not valid UTF-8")),
+    }
+    let payload_start = json_end
+    let frame_end = offset + total
+    let payload = bytes[payload_start..frame_end].to_vec()
+    let frame = Frame {
+        kind,
+        id,
+        json,
+        payload,
+    }
+    Result.Ok((frame, total))
+}
+
+pub fn decode_frame(bytes: [u8]) -> Result<Frame, EnvError> {
+    match protocol_decode_at(bytes, 0u64) {
+        .Ok(pair) => {
+            let frame = pair.0
+            let consumed = pair.1
+            if consumed != bytes.len() {
+                return Result.Err(EnvError.new(.MalformedFrame, "trailing bytes after frame"))
+            }
+            Result.Ok(frame)
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+pub fn decode_frames(bytes: [u8]) -> Result<Vec<Frame>, EnvError> {
+    let frames: Vec<Frame> = Vec.new()
+    let offset = 0u64
+    while offset < bytes.len() {
+        match protocol_decode_at(bytes, offset) {
+            .Ok(pair) => {
+                frames.push(pair.0)
+                offset += pair.1
+            },
+            .Err(error) => return Result.Err(error),
+        }
+    }
+    Result.Ok(frames)
+}
